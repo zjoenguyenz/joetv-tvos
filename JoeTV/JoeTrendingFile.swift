@@ -55,6 +55,14 @@ enum JoeTrendingFile {
     static let hostedURL = URL(
         string: "https://raw.githubusercontent.com/zjoenguyenz/dabanh-playlist/main/trending.json")!
 
+    /// CHUẨN (test 2.1.10): the server copy is tried
+    /// first in the fetch step below; hostedURL
+    /// (GitHub) is the automatic fallback tier. Both
+    /// tiers carry the same generation of the file
+    /// (single-generation rule, server hand-off §7.4).
+    static let serverURL = URL(
+        string: "http://wallydata.duckdns.org:8080/trending.json")!
+
     // MARK: Cache (the JoeYtStore idiom)
 
     /// FIX-214 (Fault 10 / FL-421): the cache lives in
@@ -173,19 +181,27 @@ enum JoeTrendingFile {
     /// rails.
     private static func fetchRails() async
         -> (rails: [JoeTrendingRail], fresh: Bool) {
-        var request = URLRequest(url: hostedURL)
-        request.timeoutInterval = 8
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        if let (data, _) = try? await URLSession.shared.data(for: request),
-           let rails = parse(data) {
-            // Cache the last-good copy for the next launch
-            // (atomic, like JoeYtStore's refresh write). A
-            // failed write is not a load failure — the
-            // freshly parsed rails still publish. The
-            // directory is JoeStorage's, created by its
-            // resolver before this URL could exist.
-            try? data.write(to: cacheURL, options: .atomic)
-            return (rails, true)
+        // CHUẨN (test 2.1.10): two-tier fetch — the
+        // server copy first, the GitHub copy on any
+        // failure (network or parse). One DiagLog line
+        // per attempt names the host that was tried.
+        for url in [serverURL, hostedURL] {
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 8
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            if let (data, _) = try? await URLSession.shared.data(for: request),
+               let rails = parse(data) {
+                DiagLog.write("TOR", "trending fetch ok host=\(url.host ?? "?") bytes=\(data.count)")
+                // Cache the last-good copy for the next launch
+                // (atomic, like JoeYtStore's refresh write). A
+                // failed write is not a load failure — the
+                // freshly parsed rails still publish. The
+                // directory is JoeStorage's, created by its
+                // resolver before this URL could exist.
+                try? data.write(to: cacheURL, options: .atomic)
+                return (rails, true)
+            }
+            DiagLog.write("TOR", "trending fetch failed host=\(url.host ?? "?")")
         }
         if let cached = try? Data(contentsOf: cacheURL),
            let rails = parse(cached) {

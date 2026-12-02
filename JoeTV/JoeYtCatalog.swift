@@ -540,6 +540,16 @@ final class JoeYtStore: ObservableObject {
     static let hostedURL = URL(
         string: "https://raw.githubusercontent.com/zjoenguyenz/dabanh-playlist/main/tvb-yt.json")!
 
+    /// CHUẨN (test 2.1.10): the server copy is tried
+    /// first in refreshCache(); hostedURL (GitHub) is
+    /// the automatic fallback tier. A tier only counts
+    /// as served when its copy decodes AND is strictly
+    /// newer than the loaded snapshot; the accepted
+    /// bytes then face the existing gate + cache-write
+    /// stage unchanged.
+    static let serverURL = URL(
+        string: "http://wallydata.duckdns.org:8080/tvb-yt.json")!
+
     private init() {}
 
     /// Idempotent: the first caller starts the load; later
@@ -698,15 +708,75 @@ final class JoeYtStore: ObservableObject {
     /// and hitch the UI.
     private func refreshCache() async {
         guard let current = snapshot else { return }
-        let data: Data
-        do {
-            let (fetched, _) = try await URLSession.shared.data(from: Self.hostedURL)
-            data = fetched
-        } catch {
-            DiagLog.write("YT", "refresh failed (network) — keeping loaded copy")
+        // CHUẨN (test 2.1.10): two-tier fetch — the
+        // server copy first; the GitHub copy is tried
+        // whenever the server tier fails to serve a
+        // usable copy (network error, undecodable
+        // payload, or a copy not strictly newer than
+        // the loaded snapshot — the same failure
+        // classes the trending loader falls back on).
+        // One DiagLog line per attempt names the host
+        // and the outcome. The decode runs in a
+        // detached task, per this class's contract
+        // that file work happens off the main actor;
+        // accepted bytes then face the existing
+        // gate + write stage below, unchanged.
+        let currentStamp = current.generatedAt
+        var accepted: Data?
+        var sawDecoded = false
+        var sawUndecodable = false
+        for url in [Self.serverURL, Self.hostedURL] {
+            let fetched: Data
+            do {
+                // An explicit per-tier timeout: a
+                // hanging tier must not starve the
+                // fallback (trending's loader caps its
+                // attempts at 8 s; 30 s here keeps the
+                // two-tier worst case inside the single
+                // 60 s default this fetch used before,
+                // with room for the 7 MB payload).
+                var request = URLRequest(url: url)
+                request.timeoutInterval = 30
+                let (d, _) = try await URLSession.shared.data(for: request)
+                fetched = d
+            } catch {
+                DiagLog.write("YT", "refresh fetch failed host=\(url.host ?? "?") (network)")
+                continue
+            }
+            let stamp = await Task.detached(priority: .utility) { () -> String? in
+                Self.decodeFile(fetched)?.generatedAt
+            }.value
+            guard let stamp = stamp else {
+                sawUndecodable = true
+                DiagLog.write("YT", "refresh fetch failed host=\(url.host ?? "?") (undecodable payload)")
+                continue
+            }
+            sawDecoded = true
+            let newStamp = Self.parseDate(stamp) ?? .distantPast
+            let oldStamp = Self.parseDate(currentStamp) ?? .distantPast
+            guard newStamp > oldStamp else {
+                DiagLog.write("YT", "refresh fetch not-newer host=\(url.host ?? "?") generatedAt=\(stamp)")
+                continue
+            }
+            DiagLog.write("YT", "refresh fetch ok host=\(url.host ?? "?") bytes=\(fetched.count)")
+            accepted = fetched
+            break
+        }
+        guard let served = accepted else {
+            // The terminal line is the pre-existing one
+            // matching what the attempts actually met:
+            // a served-but-not-newer copy, an
+            // undecodable payload, or a network failure.
+            if sawDecoded {
+                DiagLog.write("YT", "refresh skipped (hosted not newer)")
+            } else if sawUndecodable {
+                DiagLog.write("YT", "refresh rejected (decode failed)")
+            } else {
+                DiagLog.write("YT", "refresh failed (network) — keeping loaded copy")
+            }
             return
         }
-        let currentStamp = current.generatedAt
+        let data = served
         let outcome = await Task.detached(priority: .utility) { () -> String in
             guard let file = Self.decodeFile(data) else {
                 return "rejected"
