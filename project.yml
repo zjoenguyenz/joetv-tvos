@@ -179,15 +179,15 @@ targets:
         INFOPLIST_FILE: InfoJoeTV.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_OBJC_BRIDGING_HEADER: JoeTV/JoeTV-Bridging-Header.h
-        MARKETING_VERSION: "2.1.11"
-        CURRENT_PROJECT_VERSION: "74"
+        MARKETING_VERSION: "2.1.12"
+        CURRENT_PROJECT_VERSION: "75"
     info:
       path: InfoJoeTV.plist
       properties:
         CFBundleDisplayName: "Joe TV"
         CFBundleName: "Joe TV"
-        CFBundleShortVersionString: "2.1.11"
-        CFBundleVersion: "74"
+        CFBundleShortVersionString: "2.1.12"
+        CFBundleVersion: "75"
         CFBundleIconName: "AppIcon"
         CFBundleIcons:
           CFBundlePrimaryIcon:
