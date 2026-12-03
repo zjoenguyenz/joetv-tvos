@@ -2323,6 +2323,26 @@ struct JoeTVBSearchView: View {
             resultsArea
                 .focusSection()
         }
+        // FL-657 (2.1.11): the bar clearance + the PC
+        // frame, mirrored from JoeSearchView (FIX-214
+        // B8) — this layer carried NEITHER, so under
+        // Private Cinema its field row stood at the
+        // ambient frame's top, inside the raised shell
+        // bar's 148 band: the search field painted
+        // across the pill labels and the Quay lại button
+        // over the bar's right end (owner photo,
+        // 2026-12-02: "Thanh tìm kiếm vùng tvb bị
+        // chồng"). The values are the sibling search
+        // layer's own branches: +14 horizontal over the
+        // ambient 80 (the drawn x94 frame), and the
+        // joePCBarInset arithmetic (bar height − the 60
+        // the safe area already grants) on top, so the
+        // field row sits in its own band below the bar.
+        // Legacy themes keep the ambient frame exactly
+        // (their shell is a VStack — bar above content).
+        .padding(.horizontal, theme.id == .privateCinema ? 14 : 0)
+        .padding(.top, theme.id == .privateCinema
+                 ? joePCBarHeight - 60 : 0)
         // v2.0.17: strip edits search live (no debounce —
         // the snapshot is on-device; runSearch is sync).
         .onChange(of: query) { _, _ in liveSearch() }

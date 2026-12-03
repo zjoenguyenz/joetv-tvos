@@ -2676,6 +2676,11 @@ struct JoeTorrentDetail: View {
                         JoeTorNameLabel(name: member.name)
                     }
                     .joeCardButton()
+                    // FL-656 (2.1.11): the declared focus
+                    // identity — see torCastRow's note. The
+                    // credits buttons were this page's only
+                    // anonymous stops.
+                    .focused($focusedRow, equals: "cast|" + "\(member.id)")
                 }
             }
         }
@@ -2702,6 +2707,26 @@ struct JoeTorrentDetail: View {
                             JoeTorCastCellLabel(member: member)
                         }
                         .joeCardButton()
+                        // FL-656 (2.1.11): the cast stops
+                        // were the ONLY focusables on this
+                        // page with no declared focus
+                        // identity — the favourite button,
+                        // the episode chips, the stream rows
+                        // and the retry buttons are all bound
+                        // to focusedRow, and the Phim detail
+                        // binds its cast cells to a dedicated
+                        // FocusState (JoeMovieDetail's
+                        // focusedCast). In this fully
+                        // declared environment the anonymous
+                        // cast buttons were landed on only
+                        // incidentally: the owner, pulling
+                        // focus DOWN from the title block,
+                        // had to press many times before
+                        // focus reached the actor names
+                        // (2026-12-02). The binding declares
+                        // the cast in the page's own order —
+                        // header → cast → episodes → streams.
+                        .focused($focusedRow, equals: "cast|" + "\(member.id)")
                     }
                 }
             }

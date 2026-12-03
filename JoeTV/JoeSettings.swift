@@ -201,6 +201,20 @@ struct JoeSettingsView: View {
                         .font(theme.id == .privateCinema ? JoePCType.outfit(25) : .system(size: 25))
                         .foregroundStyle(TorrentSettings.isConfigured
                                          ? JoeTheme.okGreen : .orange)
+                    // FL-655 (2.1.11): the version line
+                    // stands in the header — on screen the
+                    // moment Settings opens. It previously
+                    // stood ONLY as this column's bottom
+                    // footer, below every block; the owner
+                    // checked Settings twice for it and
+                    // never reached it ("Ko có",
+                    // 2026-12-02). The value is the
+                    // bundle's own (JoeRootView.appVersion:
+                    // version + build, read at runtime),
+                    // never a literal.
+                    Text("Joe TV v\(JoeRootView.appVersion)")
+                        .font(.system(size: 23))
+                        .foregroundStyle(theme.meta)
                 }
 
                 // v2.0.8 (Phase 1): this screen was ONE
@@ -287,17 +301,16 @@ struct JoeSettingsView: View {
                     .focusSection()
 
                 // v2.0.33: the log-export block — its own
-                // focus section, below the diagnostics group,
-                // above the version footer (see logExportBlock).
+                // focus section, below the diagnostics group
+                // (see logExportBlock).
                 logExportBlock
                     .focusSection()
 
-                // Hero forensics fix (2026-11-15): the real
-                // bundle version, like the corner label — this
-                // footer carried the same frozen "v2.0.0".
-                Text("Joe TV v\(JoeRootView.appVersion)")
-                    .font(.system(size: 23))
-                    .foregroundStyle(theme.meta)
+                // FL-655 (2.1.11): the version footer that
+                // stood here (the 2026-11-15 forensics line)
+                // moved into the header above — one display
+                // per Settings root, at first paint, not at
+                // the foot of the whole column.
             }
             .id("joeSettingsTop")
         }
@@ -643,7 +656,8 @@ struct JoeSettingsView: View {
     //   Ngôn ngữ & phụ đề  → OpenSubtitles addon field
     //   Dữ liệu thiết bị   → history reset + DiagLog export
     //   Thông tin          → source diagnostics + load signposts
-    //                        + version line
+    //                        (the version line stands in the
+    //                        rail itself — FL-655, 2.1.11)
     //   Tài khoản debrid   → torrent status + ALL credential
     //                        fields + MF toggle + addon/sports/
     //                        TMDB fields + TVB Gold sign-in row
@@ -791,6 +805,21 @@ struct JoeSettingsView: View {
                 }
             }
             .padding(.top, 44)
+            // FL-655 (2.1.11): the version line stands in
+            // the rail — on screen the moment Settings
+            // opens, in every category. It previously
+            // stood ONLY at the foot of the Thông tin
+            // pane, under the diagnostics and signpost
+            // blocks; the owner checked Settings twice
+            // for it and never reached it ("Ko có",
+            // 2026-12-02) — a display nobody reaches is
+            // no display. The value is the bundle's own
+            // (JoeRootView.appVersion: version + build,
+            // read at runtime), never a literal.
+            Text("Joe TV v\(JoeRootView.appVersion)")
+                .font(JoePCType.outfit(20))
+                .foregroundStyle(theme.meta)
+                .padding(.top, 44)
         }
         // FIX-214 (FULL-THEME-AUDIT-214 B9): the rail is
         // ≈390 wide (was 440) — with the root's x94 and
@@ -913,9 +942,10 @@ struct JoeSettingsView: View {
                          "Kiểm tra nguồn phim ngay trên máy này và thông tin bản dựng.")
             diagnosticsBlock
             signpostBlock
-            Text("Joe TV v\(JoeRootView.appVersion)")
-                .font(JoePCType.outfit(23))
-                .foregroundStyle(theme.meta)
+            // FL-655 (2.1.11): the version line that
+            // stood here moved to the left rail (see
+            // pcLeftRail) — one display per Settings
+            // root, at first paint, not at a pane's foot.
         }
     }
 
