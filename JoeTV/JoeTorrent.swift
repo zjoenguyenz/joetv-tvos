@@ -1603,6 +1603,9 @@ struct JoeTorrentDetail: View {
     /// Cleared by any focusedRow change (the .onChange
     /// stage in body below).
     @State private var exitArmed = false
+    /// FL-656 (second half): the entry landing's one-shot
+    /// guard — see landEntryFocus().
+    @State private var didLandEntryFocus = false
     @FocusState private var focusedRow: String?
 
     private var meta: TorMeta { route.meta }
@@ -1670,7 +1673,51 @@ struct JoeTorrentDetail: View {
         // FIX-213 (Fault 1): any focus change on this
         // screen disarms the Menu exit (see exitArmed).
         .onChange(of: focusedRow) { _, _ in exitArmed = false }
+        // FL-656 (second half): if this view instance
+        // survives a route swap (a new torrent detail
+        // taking this one's slot in the root layer), the
+        // entry landing re-arms and lands on the NEW
+        // title's favourite button.
+        .onChange(of: meta.id) { _, _ in
+            didLandEntryFocus = false
+            landEntryFocus()
+        }
         .defaultFocus($focusedRow, "fav")
+    }
+
+    /// FL-656 (second half; owner order 2026-12-03 00:01
+    /// CST — "khi vào chi tiết phim torrent, focus sẽ rơi
+    /// vào yêu thích liền / Từ đó anh sẽ dễ dàng thấy để
+    /// điều hướng"): the deterministic entry landing.
+    /// This page's ONLY landing declaration was the
+    /// appearance-time .defaultFocus($focusedRow, "fav")
+    /// above — the construction JoeMovieDetail's v2.0.29
+    /// note convicts: an appearance-time default can
+    /// resolve to nothing the owner can see or steer
+    /// from. On device (2.1.11, cast stops declared) the
+    /// entry focus still parked OFF the favourite button
+    /// with no visible ring: DOWN wandered ~5–6 stops
+    /// before focus surfaced, LEFT surfaced at the cast
+    /// — the owner's verdict: "Nó không khắc phục lỗi".
+    /// The house fix is a FocusState WRITE at first
+    /// paint — JoeMovieDetail.landInitialFocus and
+    /// JoeActorPage.landInitialFocus are this exact
+    /// mechanism. The favourite button is the right
+    /// target: it exists at first paint in all three
+    /// bodies (hero / ultraPanel / cinemaTorHeader) and
+    /// is never disabled, so the write always has a live
+    /// target, and it is the page's declared first
+    /// element — DOWN from it reaches the cast in one
+    /// press (the 2.1.11 declaration), exactly the
+    /// visible start point the owner ordered. One-shot
+    /// per visit (the guard), so it never steals focus
+    /// back; the .defaultFocus declaration stays as the
+    /// appearance-time claim beneath the write, exactly
+    /// as JoeMovieDetail keeps its own.
+    private func landEntryFocus() {
+        guard !didLandEntryFocus else { return }
+        didLandEntryFocus = true
+        focusedRow = "fav"
     }
 
     private var standardBody: some View {
@@ -2599,6 +2646,12 @@ struct JoeTorrentDetail: View {
     // MARK: - Loading + playing
 
     private func load() async {
+        // FL-656 (second half): the entry landing write
+        // runs FIRST, before any await — the favourite
+        // button is in the tree from the first frame, so
+        // focus rests on it from the first paint (see
+        // landEntryFocus).
+        landEntryFocus()
         // v2.0.28 (FIX4 fix 3, face c): the cast fetch runs
         // beside the videos/streams loads, never in front of
         // them — the row appears when it lands.
