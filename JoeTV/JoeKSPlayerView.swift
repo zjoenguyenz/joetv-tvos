@@ -339,7 +339,11 @@ final class KSPlayerHostViewController: UIViewController, KSPlayerLayerDelegate 
         view.backgroundColor = .black
         buildControls()
         uiTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            self?.refreshTransport()
+            // claude/opt-3: scheduledTimer from main-actor code fires on the
+            // main run loop; assumeIsolated states that (Swift 6 warning).
+            MainActor.assumeIsolated {
+                self?.refreshTransport()
+            }
         }
     }
 
@@ -1245,7 +1249,11 @@ final class KSPlayerHostViewController: UIViewController, KSPlayerLayerDelegate 
     private func scheduleControlsHide() {
         hideTimer?.invalidate()
         hideTimer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: false) { [weak self] _ in
-            self?.hideControlsIfIdle()
+            // claude/opt-3: scheduledTimer from main-actor code fires on the
+            // main run loop; assumeIsolated states that (Swift 6 warning).
+            MainActor.assumeIsolated {
+                self?.hideControlsIfIdle()
+            }
         }
     }
 
