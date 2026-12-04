@@ -187,10 +187,12 @@ final class JoeImagePipeline: @unchecked Sendable {
                 return existing
             }
             let created = Task.detached(priority: .userInitiated) {
+                let started = DispatchTime.now()  // claude/opt: PerfStats
                 let img = await Self.load(url: url, bucket: bucket,
                                           session: self.session, decoded: self.decoded,
                                           userInitiated: true)
                 self.removeInFlight(k)
+                if img != nil { PerfStats.imageLoaded(since: started) }
                 return img
             }
             inFlight[k] = created
