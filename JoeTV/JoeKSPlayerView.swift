@@ -585,7 +585,12 @@ final class KSPlayerHostViewController: UIViewController, KSPlayerLayerDelegate 
         }
         lastAdvanceAt = Date()
         let ticker = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
-            self?.checkFreeze()
+            // claude/opt-3: scheduled on RunLoop.main (below), so
+            // the block runs on the main thread; same fix as the
+            // AVPlayer watchdog in JoePlayerView.
+            MainActor.assumeIsolated {
+                self?.checkFreeze()
+            }
         }
         RunLoop.main.add(ticker, forMode: .common)
         freezeTimer = ticker
