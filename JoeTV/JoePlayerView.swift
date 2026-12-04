@@ -3032,7 +3032,15 @@ private struct PlayerController: UIViewControllerRepresentable {
             lastPositionSec = -1
             lastAdvanceAt = Date()
             let ticker = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
-                self?.checkFreeze()
+                // claude/opt-3: the timer is scheduled on the main
+                // run loop (below), so its block always runs on the
+                // main thread; assumeIsolated states that to the
+                // compiler (CI 2.1.9 #18 warning: main-actor call
+                // from a nonisolated context) and traps if it ever
+                // stopped being true. Same call, same thread.
+                MainActor.assumeIsolated {
+                    self?.checkFreeze()
+                }
             }
             RunLoop.main.add(ticker, forMode: .common)
             freezeTimer = ticker
