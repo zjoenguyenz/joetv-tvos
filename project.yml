@@ -397,6 +397,12 @@ targets:
       properties:
         CFBundleDisplayName: "Joe TV"
         CFBundleName: "JoeTVTopShelf"
+        # claude/opt-3: an app extension's version must match its
+        # containing app's (CI 2.1.9 #18: "CFBundleVersion of an app
+        # extension ('1') must match that of its containing parent
+        # app ('72')"). Bump these together with the JoeTV target.
+        CFBundleShortVersionString: "2.1.12"
+        CFBundleVersion: "75"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.tv-top-shelf
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).TopShelfProvider

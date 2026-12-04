@@ -99,6 +99,8 @@ final class JoeImagePipeline: @unchecked Sendable {
         return 1920
     }
 
+    private static let bucketsLargestFirst = [1920, 1440, 960, 720, 480, 240]
+
     private func key(_ url: URL, _ bucket: Int) -> String {
         "\(url.absoluteString)|\(bucket)"
     }
@@ -119,8 +121,14 @@ final class JoeImagePipeline: @unchecked Sendable {
     /// once when the full decode lands.
     func cachedImageAnySize(for url: URL?) -> UIImage? {
         guard let url else { return nil }
-        for b in [1920, 1440, 960, 720, 480, 240] {
-            if let hit = decoded.object(forKey: key(url, b) as NSString) {
+        // claude/opt-3: this runs on EVERY render of a band layer
+        // (JoeBandImage.image is a computed property read by body).
+        // The URL's absoluteString is now built once per call
+        // instead of once per bucket (6 → 1); the keys, the probe
+        // order and the result are identical to key(url, b).
+        let base = url.absoluteString + "|"
+        for b in Self.bucketsLargestFirst {
+            if let hit = decoded.object(forKey: (base + String(b)) as NSString) {
                 return hit
             }
         }
