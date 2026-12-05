@@ -179,15 +179,15 @@ targets:
         INFOPLIST_FILE: InfoJoeTV.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_OBJC_BRIDGING_HEADER: JoeTV/JoeTV-Bridging-Header.h
-        MARKETING_VERSION: "2.1.4"
-        CURRENT_PROJECT_VERSION: "67"
+        MARKETING_VERSION: "2.1.14"
+        CURRENT_PROJECT_VERSION: "77"
     info:
       path: InfoJoeTV.plist
       properties:
         CFBundleDisplayName: "Joe TV"
         CFBundleName: "Joe TV"
-        CFBundleShortVersionString: "2.1.4"
-        CFBundleVersion: "67"
+        CFBundleShortVersionString: "2.1.14"
+        CFBundleVersion: "77"
         CFBundleIconName: "AppIcon"
         CFBundleIcons:
           CFBundlePrimaryIcon:
@@ -195,6 +195,14 @@ targets:
         UILaunchScreen: {}
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
+          # CHUẨN (test 2.1.10): the server feed is plain
+          # HTTP on the owner's data host — the exception
+          # is the only ATS route (this dict has no
+          # NSAllowsArbitraryLoads, and NSAllowsLocalNetworking
+          # would neutralise the general key anyway, FL-530).
+          NSExceptionDomains:
+            wallydata.duckdns.org:
+              NSExceptionAllowsInsecureHTTPLoads: true
         # v2.0.33: the diagnostic-log export serves the log
         # file over the home LAN from Settings (tvOS has no
         # share sheet), so the app declares its local-network

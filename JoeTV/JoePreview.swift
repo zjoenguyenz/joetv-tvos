@@ -50,6 +50,41 @@ import UIKit
 //   a Play presentation, a provider switch, the scene
 //   leaving the foreground) are deliberate actions and
 //   keep their unconditional latch at any moment.
+// - FL-654 (2.1.11) — THE RESOLVE-WINDOW SHIELD, an
+//   amendment to the arming rule above, convicted by
+//   the owner's DiagLog joetv-diag_14 on 2.1.9: both
+//   trailer attempts resolved FULLY (token, solver,
+//   1080p assembly, HLS session) yet never played —
+//   an input landed DURING the ~3.3 s resolve (a
+//   focus move at +1.35 s; a Menu jump-to-top at
+//   +0.82 s), the armed kill latched the visit, and
+//   play() then refused the landed trailer ("killed
+//   before resolve landed"). The resolve window is
+//   exactly the span where the user cannot yet see
+//   anything happen, so input there is navigation,
+//   not a verdict on a trailer that does not exist
+//   yet. NEW RULE: while an attempt is in flight but
+//   NO player has been built (attemptKind != nil,
+//   player == nil — the resolve window), the two
+//   INPUT-class entry points (focusInput and
+//   killIfAttempting) no longer kill: they record
+//   the input (inputDuringResolve, one log line) and
+//   the attempt proceeds — when the resolve lands,
+//   play() runs exactly as for an undisturbed attempt
+//   and the trailer plays, the user still being on
+//   the same detail (a detail that was left is gone:
+//   its stop()/kill() already tore this controller
+//   down). The moment a player exists, D1 is
+//   unchanged: any input kills instantly and latches.
+//   Explicit kill() calls keep their unconditional
+//   latch at ANY moment, the resolve window included
+//   (a Menu exit, a Play presentation, a provider
+//   switch, the scene leaving the foreground, a
+//   hooked button's own action). The change is
+//   confined to veto semantics: the resolve → solver
+//   → assembly → HLS → first-frame chain is not
+//   touched, and an undisturbed attempt (no input
+//   calls at all) follows a byte-identical path.
 // - Start position: a trailer plays from its OWN
 //   start (startFraction 0 — play(url:headers:
 //   startFraction:) carries the fraction; the 0.22
@@ -166,6 +201,15 @@ final class JoePreviewController: ObservableObject {
     /// this controller's lifetime (one controller = one
     /// detail presentation).
     private var killedForVisit = false
+    /// FL-654 (2.1.11): an input-class signal (a focus
+    /// move, a Menu jump-to-top) arrived during the
+    /// current attempt's resolve window — recorded, NOT
+    /// latched (see the header's FL-654 note). Read by
+    /// no gate: play() proceeds on the resolve landing
+    /// exactly as for an undisturbed attempt. Cleared
+    /// when the attempt closes (play() hand-over,
+    /// abortAttempt, teardown).
+    private var inputDuringResolve = false
     /// Attempt bookkeeping: the kind label for the log
     /// lines and the stamp the first-frame latency is
     /// measured from (attempt = the moment the dwell
@@ -216,6 +260,7 @@ final class JoePreviewController: ObservableObject {
         log("preview fallback reason=\(reason) — static backdrop stays")
         attemptKind = nil
         attemptStartedAt = nil
+        inputDuringResolve = false
     }
 
     /// Play one resolved URL (the attempt's own stream:
@@ -241,6 +286,13 @@ final class JoePreviewController: ObservableObject {
             attemptStartedAt = nil
             return false
         }
+        // FL-654 (2.1.11): the resolve has landed and no
+        // genuine kill intervened — the attempt proceeds
+        // exactly as an undisturbed one, whatever input
+        // the resolve window recorded. The shield's job
+        // ends here: from the player build on, D1's
+        // ordinary rules own every input.
+        inputDuringResolve = false
         generation += 1
         let gen = generation
         let startedAt = attemptStartedAt ?? Date()
@@ -327,7 +379,29 @@ final class JoePreviewController: ObservableObject {
     /// arming rule the shape no longer decides anything.
     func focusInput(landingShaped: Bool) {
         guard attemptKind != nil || player != nil else { return }
+        // FL-654 (2.1.11): the resolve window (attempt
+        // in flight, no player built yet) is shielded —
+        // the input is recorded and the attempt proceeds
+        // (see the header's FL-654 note). Once a player
+        // exists the kill below is D1 verbatim.
+        if player == nil {
+            noteInputDuringResolve()
+            return
+        }
         kill(reason: "input")
+    }
+
+    /// FL-654 (2.1.11): record an input-class signal
+    /// that arrived during the current attempt's
+    /// resolve window. One log line per attempt — the
+    /// DiagLog keeps the evidence that the shield was
+    /// exercised, and the landed trailer's own lines
+    /// (resolve kind / first frame) follow it when the
+    /// resolve lands.
+    private func noteInputDuringResolve() {
+        guard !inputDuringResolve else { return }
+        inputDuringResolve = true
+        log("preview input during resolve — veto deferred (FL-654)")
     }
 
     /// D1: any input kills the preview for this visit.
@@ -376,8 +450,19 @@ final class JoePreviewController: ObservableObject {
     /// who jumps to the top and then simply waits still
     /// sees the trailer. Actions that LEAVE the page keep
     /// the unconditional kill() above.
+    /// FL-654 (2.1.11): the resolve window is shielded
+    /// here too — the diag_14 Menu kill at +0.82 s was
+    /// this method's jump-to-top branch landing while
+    /// the trailer was still resolving. While no player
+    /// has been built, the signal is recorded and the
+    /// attempt proceeds; once a player exists, the kill
+    /// below is unchanged.
     func killIfAttempting(reason: String) {
         guard attemptKind != nil || player != nil else { return }
+        if player == nil {
+            noteInputDuringResolve()
+            return
+        }
         kill(reason: reason)
     }
 
@@ -406,6 +491,7 @@ final class JoePreviewController: ObservableObject {
         player = nil
         attemptKind = nil
         attemptStartedAt = nil
+        inputDuringResolve = false
     }
 
     // MARK: Playback run

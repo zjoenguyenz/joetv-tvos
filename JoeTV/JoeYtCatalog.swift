@@ -299,6 +299,15 @@ struct JoeYtFile: Codable, Sendable {
     let series: [JoeYtSeries]
 }
 
+/// Just the stamp of a JoeYtFile (claude/opt-1,
+/// OPTIMIZATION-AUDIT item 3): buildFromDisk reads this from
+/// both copies to choose one, then fully decodes only the
+/// chosen copy. Any document that decodes as a JoeYtFile also
+/// decodes as this (same required top-level String key).
+private struct JoeYtFileStamp: Decodable, Sendable {
+    let generatedAt: String
+}
+
 // MARK: - Poster resolution (2.0.47)
 //
 // The owner's order: YouTube/TVB series cards and the
@@ -531,6 +540,16 @@ final class JoeYtStore: ObservableObject {
     static let hostedURL = URL(
         string: "https://raw.githubusercontent.com/zjoenguyenz/dabanh-playlist/main/tvb-yt.json")!
 
+    /// CHUẨN (test 2.1.10): the server copy is tried
+    /// first in refreshCache(); hostedURL (GitHub) is
+    /// the automatic fallback tier. A tier only counts
+    /// as served when its copy decodes AND is strictly
+    /// newer than the loaded snapshot; the accepted
+    /// bytes then face the existing gate + cache-write
+    /// stage unchanged.
+    static let serverURL = URL(
+        string: "http://wallydata.duckdns.org:8080/tvb-yt.json")!
+
     private init() {}
 
     /// Idempotent: the first caller starts the load; later
@@ -609,6 +628,10 @@ final class JoeYtStore: ObservableObject {
         try? JSONDecoder().decode(JoeYtFile.self, from: data)
     }
 
+    private nonisolated static func decodeStamp(_ data: Data) -> String? {
+        (try? JSONDecoder().decode(JoeYtFileStamp.self, from: data))?.generatedAt
+    }
+
     private nonisolated static func parseDate(_ string: String) -> Date? {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime]
@@ -625,28 +648,44 @@ final class JoeYtStore: ObservableObject {
                                           withExtension: "json")
             .flatMap { try? Data(contentsOf: $0) }
         let cacheData = try? Data(contentsOf: cacheURL)
-        let bundled = bundledData.flatMap { decodeFile($0) }
-        let cached = cacheData.flatMap { decodeFile($0) }
 
+        // claude/opt-1 (OPTIMIZATION-AUDIT item 3): pre-fix both
+        // ~6.9 MB copies were FULLY decoded (and held at once)
+        // only to compare their stamps. Now the stamps are read
+        // first, the copies are ordered by exactly the old rule
+        // (cache wins ties; an unparseable stamp sorts as
+        // distantPast), and only the preferred copy is fully
+        // decoded. If it fails to decode, the other copy is
+        // tried — the old "a copy that fails to decode is not a
+        // candidate" outcome — so the chosen file is the same
+        // in every case.
+        var candidates: [(data: Data, fromCache: Bool)] = []
+        let bundledStamp = bundledData.flatMap { decodeStamp($0) }
+        let cachedStamp = cacheData.flatMap { decodeStamp($0) }
+        switch (bundledData, bundledStamp, cacheData, cachedStamp) {
+        case let (b?, bs?, c?, cs?):
+            let bd = parseDate(bs) ?? .distantPast
+            let cd = parseDate(cs) ?? .distantPast
+            if cd >= bd {
+                candidates = [(c, true), (b, false)]
+            } else {
+                candidates = [(b, false), (c, true)]
+            }
+        case let (b?, _?, _, nil):
+            candidates = [(b, false)]
+        case let (_, nil, c?, _?):
+            candidates = [(c, true)]
+        default:
+            return nil
+        }
         var chosen: JoeYtFile?
         var fromCache = false
-        switch (bundled, cached) {
-        case let (b?, c?):
-            let bd = parseDate(b.generatedAt) ?? .distantPast
-            let cd = parseDate(c.generatedAt) ?? .distantPast
-            if cd >= bd {
-                chosen = c
-                fromCache = true
-            } else {
-                chosen = b
+        for candidate in candidates {
+            if let file = decodeFile(candidate.data) {
+                chosen = file
+                fromCache = candidate.fromCache
+                break
             }
-        case let (b?, nil):
-            chosen = b
-        case let (nil, c?):
-            chosen = c
-            fromCache = true
-        case (nil, nil):
-            return nil
         }
         guard let file = chosen else { return nil }
         let displayed = TVBCatalogStore.load()?
@@ -669,15 +708,75 @@ final class JoeYtStore: ObservableObject {
     /// and hitch the UI.
     private func refreshCache() async {
         guard let current = snapshot else { return }
-        let data: Data
-        do {
-            let (fetched, _) = try await URLSession.shared.data(from: Self.hostedURL)
-            data = fetched
-        } catch {
-            DiagLog.write("YT", "refresh failed (network) — keeping loaded copy")
+        // CHUẨN (test 2.1.10): two-tier fetch — the
+        // server copy first; the GitHub copy is tried
+        // whenever the server tier fails to serve a
+        // usable copy (network error, undecodable
+        // payload, or a copy not strictly newer than
+        // the loaded snapshot — the same failure
+        // classes the trending loader falls back on).
+        // One DiagLog line per attempt names the host
+        // and the outcome. The decode runs in a
+        // detached task, per this class's contract
+        // that file work happens off the main actor;
+        // accepted bytes then face the existing
+        // gate + write stage below, unchanged.
+        let currentStamp = current.generatedAt
+        var accepted: Data?
+        var sawDecoded = false
+        var sawUndecodable = false
+        for url in [Self.serverURL, Self.hostedURL] {
+            let fetched: Data
+            do {
+                // An explicit per-tier timeout: a
+                // hanging tier must not starve the
+                // fallback (trending's loader caps its
+                // attempts at 8 s; 30 s here keeps the
+                // two-tier worst case inside the single
+                // 60 s default this fetch used before,
+                // with room for the 7 MB payload).
+                var request = URLRequest(url: url)
+                request.timeoutInterval = 30
+                let (d, _) = try await URLSession.shared.data(for: request)
+                fetched = d
+            } catch {
+                DiagLog.write("YT", "refresh fetch failed host=\(url.host ?? "?") (network)")
+                continue
+            }
+            let stamp = await Task.detached(priority: .utility) { () -> String? in
+                Self.decodeFile(fetched)?.generatedAt
+            }.value
+            guard let stamp = stamp else {
+                sawUndecodable = true
+                DiagLog.write("YT", "refresh fetch failed host=\(url.host ?? "?") (undecodable payload)")
+                continue
+            }
+            sawDecoded = true
+            let newStamp = Self.parseDate(stamp) ?? .distantPast
+            let oldStamp = Self.parseDate(currentStamp) ?? .distantPast
+            guard newStamp > oldStamp else {
+                DiagLog.write("YT", "refresh fetch not-newer host=\(url.host ?? "?") generatedAt=\(stamp)")
+                continue
+            }
+            DiagLog.write("YT", "refresh fetch ok host=\(url.host ?? "?") bytes=\(fetched.count)")
+            accepted = fetched
+            break
+        }
+        guard let served = accepted else {
+            // The terminal line is the pre-existing one
+            // matching what the attempts actually met:
+            // a served-but-not-newer copy, an
+            // undecodable payload, or a network failure.
+            if sawDecoded {
+                DiagLog.write("YT", "refresh skipped (hosted not newer)")
+            } else if sawUndecodable {
+                DiagLog.write("YT", "refresh rejected (decode failed)")
+            } else {
+                DiagLog.write("YT", "refresh failed (network) — keeping loaded copy")
+            }
             return
         }
-        let currentStamp = current.generatedAt
+        let data = served
         let outcome = await Task.detached(priority: .utility) { () -> String in
             guard let file = Self.decodeFile(data) else {
                 return "rejected"

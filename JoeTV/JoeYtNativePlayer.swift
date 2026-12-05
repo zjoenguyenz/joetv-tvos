@@ -176,6 +176,35 @@ final class JoeYtNativePlayerModel: ObservableObject {
     /// current; the waiting leg's threshold keys on it
     /// (45 s while starting up, 20 s mid-episode).
     private var currentItemFramed = false
+    /// FL-485 (2.1.6): the CURRENT item has ENDED
+    /// (AVPlayerItemDidPlayToEndTime fired for it). The
+    /// stall watchdog reads this: an ended item parked at
+    /// pos == duration is ENDED, never a mid-episode
+    /// freeze, and must never draw recoverOrFail /
+    /// terminalFailure. Set at the top of
+    /// handleItemEnded; cleared wherever a new item
+    /// becomes current (start, the supervisor's
+    /// transition block, the recovery completion, the
+    /// muxed swap, the FL-484 loopback re-presentation)
+    /// and in retry().
+    private var currentItemEnded = false
+    /// FL-484 (2.1.6): the loopback-connect retry budget
+    /// for the CURRENT item — a bounded count of
+    /// same-playable re-presentations spent on a local
+    /// connect refusal WITHOUT consuming recoverySpent.
+    /// Reset at the same points as currentItemEnded.
+    private var loopbackRetries = 0
+    /// FL-485 (2.1.6): the status observation on the
+    /// QUEUED successor item. Until now a queued item
+    /// carried no status observer at all — a successor
+    /// that failed (or never loaded) while queued was
+    /// invisible until the current item ended and the
+    /// queue silently failed to advance (the convicted
+    /// specimen: a queued ep=4 item with zero requests to
+    /// its session in 23 minutes). Installed at both
+    /// insert sites; invalidated wherever the queue
+    /// bookkeeping is cleared.
+    private var queuedStatusObservation: NSKeyValueObservation?
     /// 2.0.44 watchdog: the waiting leg's progress
     /// baselines. While the playhead or the loaded
     /// buffer end keeps moving, the waiting deadline
@@ -198,6 +227,54 @@ final class JoeYtNativePlayerModel: ObservableObject {
     /// model only carries them across items.
     private var manualSelections: [AVMediaCharacteristic: AVMediaSelectionOption?] = [:]
     private var itemStatusObservation: NSKeyValueObservation?
+    /// FL-499 witness (log-only): timeControlStatus
+    /// transitions, so pause provenance is provable from
+    /// DiagLog.
+    private var timeControlObservation: NSKeyValueObservation?
+    private var lastLoggedTimeControl: AVPlayer.TimeControlStatus?
+    /// FL-499 witness (log-only): the current item's
+    /// selected legible/audible options, re-read by the
+    /// supervisor; a change WITHIN an item is logged (the
+    /// item-start selection keeps its own line), so a
+    /// subtitle pick made in the player's panel is
+    /// provable from DiagLog.
+    /// FL-499 gate R1 F-C1: the OWNER's pause intent —
+    /// set only on positive evidence (a transition to
+    /// .paused on a healthy, not-ended item while the
+    /// phase is starting/playing — Brief 2: the KVO is the
+    /// only source, the Play/Pause bridge is deleted),
+    /// cleared by any
+    /// transition to playing/waiting and by retry().
+    /// Recovery completions consult it before play(), and
+    /// the failure funnel defers to it (deferredFailure).
+    /// A bare timeControlStatus == .paused is NOT used:
+    /// an item failure itself drops the player's rate, so
+    /// that test would also defer every failure that hits
+    /// a PLAYING episode (inference) and freeze the screen.
+    private var ownerPaused = false
+    /// FL-499 gate R1 F-C1: a failure that arrived while
+    /// the owner had paused — held, not recovered, until
+    /// the owner's next Play (native resume seen by the
+    /// KVO, or a nonzero rate seen by the supervisor).
+    private var deferredFailure: DeferredFailure?
+
+    /// FL-499 gate R1 F-C2: a held failure is stamped with
+    /// the episode (index + item identity) that produced
+    /// it. An episode transition cancels it; a release
+    /// whose stamp does not match the episode on screen
+    /// drops it — it never runs against another episode.
+    private struct DeferredFailure {
+        var reason: String
+        var loopback: Bool
+        let episodeIndex: Int
+        let itemID: ObjectIdentifier?
+        /// The owner's Play already asked for it, but the
+        /// funnel was busy (opInFlight): run when free.
+        var released = false
+    }
+    private var selectionWitnessItem: ObjectIdentifier?
+    private var selectionWitnessValue: String?
+    private var selectionWitnessTick = 0
     private var endObserver: NSObjectProtocol?
     private var stallObserver: NSObjectProtocol?
     /// FL-343 (A) paused-limbo bookkeeping. The leg's
@@ -323,6 +400,21 @@ final class JoeYtNativePlayerModel: ObservableObject {
             resumeCandidateDuration = Double(row.dur) / 1000
         }
         player.automaticallyWaitsToMinimizeStalling = true
+        timeControlObservation = player.observe(\.timeControlStatus, options: [.new]) {
+            [weak self] observed, _ in
+            // Sendable values only cross to the main actor
+            // (the itemStatusObservation pattern).
+            let status = observed.timeControlStatus
+            let seconds = observed.currentTime().seconds
+            let item = observed.currentItem
+            let itemHealthy = item?.status == .readyToPlay && item?.error == nil
+            let duration = item?.duration.seconds ?? .nan
+            let atEnd = duration.isFinite && seconds.isFinite && seconds >= duration - 1
+            Task { @MainActor in
+                self?.witnessTimeControl(status, at: seconds)
+                self?.trackOwnerPause(status, itemHealthy: itemHealthy, atEnd: atEnd)
+            }
+        }
         startSupervisor()
         // The initial build chain carries the attempt
         // token like every other chain (review round 1,
@@ -357,10 +449,12 @@ final class JoeYtNativePlayerModel: ObservableObject {
             JoeYtQualityMap.record(pid: self.request.pid,
                                    height: built.height)
             self.currentItemFramed = false
+            self.currentItemEnded = false
+            self.loopbackRetries = 0
             self.player.replaceCurrentItem(with: item)
             self.observeCurrentItem(item)
             self.playStartedAt = Date()
-            self.player.play()
+            self.playUnlessOwnerPaused(site: "mở player")
             self.log("mở player — ep=\(self.currentIndex + 1) kind=\(self.kindName(self.firstPlayable.kind)) itag=\(self.firstPlayable.videoItag)")
             self.startPrefetch()
         }
@@ -393,6 +487,12 @@ final class JoeYtNativePlayerModel: ObservableObject {
         statusTask?.cancel()
         supervisorTask?.cancel()
         itemStatusObservation?.invalidate()
+        timeControlObservation?.invalidate()
+        timeControlObservation = nil
+        // FL-485 (2.1.6): the queued successor's
+        // observation dies with the player's own.
+        queuedStatusObservation?.invalidate()
+        queuedStatusObservation = nil
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
         }
@@ -434,7 +534,7 @@ final class JoeYtNativePlayerModel: ObservableObject {
             return (AVPlayerItem(url: url), nil, playable.height)
         case .assembly:
             if let session = await JoeYtHlsServer.shared.makeSession(
-                playable: playable, userAgent: JoeYtClientSpec.tvSamsung.userAgent) {
+                playable: playable, userAgent: playable.clientUserAgent) {
                 return (AVPlayerItem(url: session.url), session.sessionID,
                         playable.height)
             }
@@ -483,8 +583,19 @@ final class JoeYtNativePlayerModel: ObservableObject {
             [weak self] observed, _ in
             let status = observed.status
             let errorText = observed.error?.localizedDescription
+            // FL-484 (2.1.6): the error's domain + code ride
+            // along (Sendable values, the same FL-343
+            // pattern) so the failure classifier can tell a
+            // loopback connect refusal from an origin
+            // failure — the text alone cannot convict the
+            // class.
+            let nsError = observed.error as NSError?
+            let errorDomain = nsError?.domain
+            let errorCode = nsError?.code
             Task { @MainActor in
-                self?.handleItemStatus(status, errorText: errorText)
+                self?.handleItemStatus(status, errorText: errorText,
+                                       errorDomain: errorDomain,
+                                       errorCode: errorCode)
             }
         }
         endObserver = NotificationCenter.default.addObserver(
@@ -510,7 +621,9 @@ final class JoeYtNativePlayerModel: ObservableObject {
     }
 
     private func handleItemStatus(_ status: AVPlayerItem.Status,
-                                  errorText: String?) {
+                                  errorText: String?,
+                                  errorDomain: String? = nil,
+                                  errorCode: Int? = nil) {
         guard !terminal else { return }
         switch status {
         case .readyToPlay:
@@ -523,13 +636,212 @@ final class JoeYtNativePlayerModel: ObservableObject {
             // log; this line is that log, at the call
             // point, once per item.)
             log("media selection ep=\(currentIndex + 1): legible=\(selectionLanguage(of: player.currentItem, characteristic: .legible)) audible=\(selectionLanguage(of: player.currentItem, characteristic: .audible))")
+            log("item start ep=\(currentIndex + 1): \(seekWitness(of: player.currentItem))")
         case .failed:
             let message = errorText
                 ?? "item failed (không có error text)"
             log("item FAILED ep=\(currentIndex + 1) — \(message)")
-            recoverOrFail(reason: message)
+            let loopback = isLoopbackConnectFailure(errorDomain: errorDomain,
+                                                    errorCode: errorCode,
+                                                    errorText: errorText)
+            if deferIfOwnerPaused(reason: message, loopback: loopback) { return }
+            // FL-484 (2.1.6): classify BEFORE the cascade.
+            // A loopback connect refusal against the app's
+            // OWN 127.0.0.1 assembly relay is a LOCAL
+            // failure class of its own: the 2026-11-24
+            // trace showed it firing ~40–100 ms after
+            // placement, while the wedged listener
+            // momentarily refused connects, and the
+            // unclassified cascade burned the ONE-SHOT
+            // recovery on it exactly like a dead origin —
+            // the cascade's next step then diverted to
+            // the muxed swap and the episode silently
+            // dropped to the muxed tier. On this class the
+            // SAME assembly playable is re-presented
+            // (bounded) and the recovery budget is NOT
+            // consumed. Every other failure flows into
+            // recoverOrFail exactly as before. This
+            // handler is the single funnel for fresh open,
+            // resume and autoplay-next alike — every
+            // item-open surface shares this classification.
+            if loopback {
+                retryLoopbackItem(reason: message)
+            } else {
+                recoverOrFail(reason: message)
+            }
         default:
             break
+        }
+    }
+
+    /// FL-484 (2.1.6): the loopback connect-refusal
+    /// class — the CURRENT item is an assembly item (its
+    /// URL is the app's own 127.0.0.1 relay) AND the
+    /// failure is a connect refusal: NSURLErrorDomain
+    /// -1004 (NSURLErrorCannotConnectToHost), or the
+    /// exact refusal text the incident log carried
+    /// ("Could not connect to the server." — the
+    /// localized text of that same code on this OS).
+    private func isLoopbackConnectFailure(errorDomain: String?,
+                                          errorCode: Int?,
+                                          errorText: String?) -> Bool {
+        guard currentPlayable?.kind == .assembly else { return false }
+        if errorDomain == NSURLErrorDomain,
+           errorCode == NSURLErrorCannotConnectToHost {
+            return true
+        }
+        return errorText == "Could not connect to the server."
+    }
+
+    /// FL-484 (2.1.6): re-present the SAME assembly
+    /// playable after a loopback connect refusal — a
+    /// fresh item (and a fresh assembly session) on the
+    /// same relay, replaced in, re-observed, sought back
+    /// to the vouched checkpoint, played. Bounded at 2
+    /// re-presentations per item; recoverySpent is NOT
+    /// touched — a local refusal is not an origin
+    /// failure, and spending the one-shot re-resolve on
+    /// it is the convicted defect. On exhaustion (or a
+    /// failed rebuild) the normal cascade resumes with
+    /// the refusal as its reason. The completion mirrors
+    /// recoverOrFail's discipline: attempt token, the
+    /// in-flight gate, the episode-index revalidation,
+    /// the prefetched-queue reconciliation, and the
+    /// armed-advance consumption.
+    private func retryLoopbackItem(reason: String) {
+        guard !terminal, !opInFlight else { return }
+        if deferIfOwnerPaused(reason: reason, loopback: true) { return }
+        guard loopbackRetries < 2, let playable = currentPlayable else {
+            log("FL-484: loopback retry đã hết (hoặc không còn playable) — về cascade thường")
+            recoverOrFail(reason: reason)
+            return
+        }
+        loopbackRetries += 1
+        let myTry = loopbackRetries
+        attempt += 1
+        let myAttempt = attempt
+        opInFlight = true
+        let episodeIndex = currentIndex
+        let seekTo = checkpointSeconds
+        log("FL-484: loopback connect bị từ chối — dựng lại item assembly ep=\(currentIndex + 1) (thử \(myTry)/2, KHÔNG tốn recovery) — \(reason)")
+        Task { [weak self] in
+            guard let self else { return }
+            // A short beat for the wedged listener to
+            // clear before the new session's first fetch.
+            try? await Task.sleep(nanoseconds: 750_000_000)
+            let built = await self.buildItem(for: playable)
+            guard !self.terminal, self.attempt == myAttempt else {
+                self.opInFlight = false
+                return
+            }
+            guard let built else {
+                self.opInFlight = false
+                self.log("FL-484: dựng lại item thất bại — về cascade thường")
+                self.recoverOrFail(reason: reason)
+                return
+            }
+            guard self.currentIndex == episodeIndex else {
+                self.opInFlight = false
+                self.log("FL-484: tập hiện tại đã đổi trong lúc dựng lại — bỏ replace")
+                return
+            }
+            self.currentItemHeight = built.height
+            self.currentItemFramed = false
+            self.currentItemEnded = false
+            self.player.replaceCurrentItem(with: built.item)
+            self.observeCurrentItem(built.item)
+            // The same queue reconciliation as the
+            // recovery replace: a dropped prefetched item
+            // must not leave stale bookkeeping behind.
+            if let queued = self.queuedItem,
+               !self.player.items().contains(where: { $0 === queued }) {
+                self.clearQueuedBookkeeping()
+                self.log("FL-484: item prefetch không còn trong hàng đợi sau replace — dọn sổ, prefetch lại")
+                self.startPrefetch()
+            }
+            if seekTo > 2 {
+                await self.player.seek(
+                    to: CMTime(seconds: seekTo, preferredTimescale: 600))
+            }
+            self.waitingSince = nil
+            self.advanceUnconfirmedSince = nil
+            self.pausedStallSince = nil
+            self.playStartedAt = Date()
+            self.playUnlessOwnerPaused(site: "FL-484 loopback")
+            self.opInFlight = false
+            self.log("FL-484: item assembly đã dựng lại — phát ep=\(self.currentIndex + 1) từ \(Int(seekTo))s")
+            if self.advancePending, !self.prefetchInFlight {
+                self.advancePending = false
+                self.runAdvanceChain()
+            }
+        }
+    }
+
+    /// FL-485 (2.1.6): clear every piece of queued-
+    /// successor bookkeeping in one place — the item, its
+    /// index / playable / session / height, and its
+    /// status observation — so no field (or observer) is
+    /// left stale behind when a path drops the queue.
+    /// The pre-existing clear points keep their inline
+    /// field writes and additionally invalidate the
+    /// observation (see the transition block, the two
+    /// replace reconciliations, and stop()).
+    private func clearQueuedBookkeeping() {
+        queuedStatusObservation?.invalidate()
+        queuedStatusObservation = nil
+        queuedItem = nil
+        queuedIndex = nil
+        queuedPlayable = nil
+        queuedSessionID = nil
+        queuedItemHeight = 0
+    }
+
+    /// FL-485 (2.1.6): observe the QUEUED successor's
+    /// status from the moment it is inserted. A queued
+    /// item that fails while waiting is logged the moment
+    /// it happens — previously invisible, because no
+    /// observer existed. The DECISION is still taken at
+    /// item end (handleItemEnded) and by the watchdog's
+    /// ended leg, which read the same status. The
+    /// callback hops to the main actor with Sendable
+    /// values only (the FL-343 discipline): the item
+    /// itself is matched by ObjectIdentifier, never
+    /// carried across the hop.
+    private func observeQueuedItem(_ item: AVPlayerItem) {
+        queuedStatusObservation?.invalidate()
+        let watchedID = ObjectIdentifier(item)
+        queuedStatusObservation = item.observe(\.status, options: [.new, .initial]) {
+            [weak self] observed, _ in
+            let status = observed.status
+            let errorText = observed.error?.localizedDescription
+            Task { @MainActor in
+                guard let self,
+                      let queued = self.queuedItem,
+                      ObjectIdentifier(queued) == watchedID,
+                      status == .failed else { return }
+                self.log("FL-485: item xếp hàng ep=\((self.queuedIndex ?? -1) + 1) FAILED trong lúc chờ — \(errorText ?? "không có error text")")
+            }
+        }
+    }
+
+    /// FL-485 (2.1.6): the queued successor cannot carry
+    /// the advance (it failed, or it never became ready):
+    /// drop it from the player and the bookkeeping, then
+    /// take the EXPLICIT advance — armed behind an
+    /// in-flight operation exactly like the
+    /// nothing-queued case, or the gated
+    /// resolve → insert → advance chain now (the same
+    /// flow a fresh next-episode open uses).
+    private func dropQueuedAndAdvanceExplicitly() {
+        if let queued = queuedItem {
+            player.remove(queued)
+        }
+        clearQueuedBookkeeping()
+        if prefetchInFlight || opInFlight {
+            advancePending = true
+            log("FL-485: advance tường minh đã arm (đang bận: prefetch/recovery)")
+        } else {
+            runAdvanceChain()
         }
     }
 
@@ -541,6 +853,11 @@ final class JoeYtNativePlayerModel: ObservableObject {
 
     private func handleItemEnded() {
         guard !terminal else { return }
+        // FL-485 (2.1.6): record the end FIRST — the
+        // stall watchdog reads currentItemEnded, and an
+        // item parked at pos == duration from this moment
+        // on is ENDED, never a mid-episode freeze.
+        currentItemEnded = true
         // The outgoing item is still the current item at
         // this instant — capture the owner's manual
         // subtitle/audio picks from it before the queue
@@ -548,37 +865,66 @@ final class JoeYtNativePlayerModel: ObservableObject {
         captureManualSelections(from: player.currentItem)
         log("item hết ep=\(currentIndex + 1)")
         if !hasNextEpisode {
+            // FL-499 gate R2: nothing may recover behind
+            // the end slate.
+            cancelDeferredFailure(why: "hết tập cuối — end slate")
             phase = .ended
             log("hết tập cuối — end slate")
             return
         }
-        // With the next item already queued, the queue
-        // itself advances; the supervisor's currentItem
-        // watch performs the index bookkeeping (one code
-        // path for both the automatic and the manual
-        // advance — FL-330).
+        // FL-485 (2.1.6): with a successor queued, its
+        // STATE decides — the pre-fix handler did nothing
+        // here and trusted the queue to advance, but the
+        // convicted specimen's queued item had never
+        // loaded at all (zero requests to its session in
+        // 23 minutes, no status observer anywhere), so
+        // the advance silently never came and the stall
+        // watchdog later condemned the ENDED item.
+        //
+        // READY: the queue itself advances; the
+        // supervisor's currentItem watch performs the
+        // index bookkeeping (one code path for both the
+        // automatic and the manual advance — FL-330) —
+        // exactly the pre-fix behaviour.
+        //
+        // FAILED, or never became ready: drop the queued
+        // item and run the explicit advance (the same
+        // resolve+present flow a fresh next-episode open
+        // uses) instead of trusting an advance that
+        // cannot come.
         //
         // With NOTHING queued (review round 2, BLOCKER
-        // 2) the queue cannot advance: the player sits
-        // paused on the ended item, timeControlStatus is
-        // .paused — never .waiting — so the stall leg can
-        // never fire. Drive the same path a press would
-        // take: arm behind the in-flight prefetch, or run
-        // the gated chain now.
-        if queuedItem == nil {
-            if prefetchInFlight || opInFlight {
-                // opInFlight = a recovery chain is
-                // re-placing this episode (review round
-                // 3, MINOR): arm exactly like the prefetch
-                // case — the recovery completion consumes
-                // the arm when its gate frees. (Arming was
-                // previously skipped here, and the advance
-                // was silently lost.)
-                advancePending = true
-                log("hết tập trong lúc đang bận (prefetch/recovery) — advance đã arm")
-            } else {
-                runAdvanceChain()
+        // 2) the queue cannot advance either: the player
+        // sits paused on the ended item, timeControlStatus
+        // is .paused — never .waiting — so the stall leg
+        // can never fire. Drive the same path a press
+        // would take: arm behind the in-flight prefetch,
+        // or run the gated chain now.
+        if let queued = queuedItem {
+            switch queued.status {
+            case .readyToPlay:
+                log("FL-485: hết tập — successor ep=\(currentIndex + 2) READY, queue tự advance (native)")
+            case .failed:
+                log("FL-485: hết tập — successor ep=\(currentIndex + 2) đã FAILED trong hàng đợi — bỏ hàng đợi, chạy advance tường minh")
+                dropQueuedAndAdvanceExplicitly()
+            default:
+                log("FL-485: hết tập — successor ep=\(currentIndex + 2) chưa từng ready (status=\(queued.status.rawValue)) — bỏ hàng đợi, chạy advance tường minh")
+                dropQueuedAndAdvanceExplicitly()
             }
+            return
+        }
+        if prefetchInFlight || opInFlight {
+            // opInFlight = a recovery chain is
+            // re-placing this episode (review round
+            // 3, MINOR): arm exactly like the prefetch
+            // case — the recovery completion consumes
+            // the arm when its gate frees. (Arming was
+            // previously skipped here, and the advance
+            // was silently lost.)
+            advancePending = true
+            log("hết tập trong lúc đang bận (prefetch/recovery) — advance đã arm")
+        } else {
+            runAdvanceChain()
         }
     }
 
@@ -609,6 +955,10 @@ final class JoeYtNativePlayerModel: ObservableObject {
             // F-2).
             saveProgressSnapshot(durationOverride: currentDurationSeconds)
             currentIndex = index
+            // FL-485 (2.1.6): the promoted item's queued
+            // observation is spent with its bookkeeping.
+            queuedStatusObservation?.invalidate()
+            queuedStatusObservation = nil
             queuedItem = nil
             queuedIndex = nil
             queuedSessionID = nil
@@ -634,6 +984,7 @@ final class JoeYtNativePlayerModel: ObservableObject {
                 }
             }
             recoverySpent = false
+            cancelDeferredFailure(why: "queue đã sang ep=\(index + 1) (supervisor xác nhận chuyển tập)")
             // FL-347: the new episode gets its own muxed
             // budget, and the prefetched playable is
             // promoted to current — only NOW, at the
@@ -643,6 +994,8 @@ final class JoeYtNativePlayerModel: ObservableObject {
             currentPlayable = queuedPlayable
             queuedPlayable = nil
             currentItemFramed = false
+            currentItemEnded = false
+            loopbackRetries = 0
             firstFrameLogged = false
             waitingSince = nil
             // The advance the stamp waited on HAS landed
@@ -735,6 +1088,19 @@ final class JoeYtNativePlayerModel: ObservableObject {
             if d.isFinite, d > 0 { currentDurationSeconds = d }
         }
 
+        witnessMediaSelection()
+        // FL-499 gate R1 F-C1: a native resume on a failed
+        // item may never reach .playing/.waiting — a
+        // nonzero rate is the owner's Play all the same.
+        // A release the busy funnel parked (released) runs
+        // as soon as no operation is in flight.
+        if let held = deferredFailure, !opInFlight,
+           phase == .starting || phase == .playing,
+           held.released || player.rate != 0 {
+            ownerPaused = false
+            runDeferredFailure(trigger: held.released ? "đã nhả, funnel rảnh" : "rate≠0")
+        }
+
         let status = player.timeControlStatus
         if status == .playing {
             waitingSince = nil
@@ -817,8 +1183,34 @@ final class JoeYtNativePlayerModel: ObservableObject {
             let limit: TimeInterval = currentItemFramed ? 20 : 45
             if let since = waitingSince,
                Date().timeIntervalSince(since) > limit, !opInFlight {
-                log("stall — waiting \(Int(limit))s ở ep=\(currentIndex + 1) tại \(Int(checkpointSeconds))s (khung: \(currentItemFramed ? "giữa tập" : "khởi động"), không tiến triển)")
-                recoverOrFail(reason: "stall waiting \(Int(limit))s")
+                // FL-485 (2.1.6): an ENDED item waiting on
+                // its queued successor is not stalled — it
+                // is finished. The pre-fix leg read
+                // pos == duration as a freeze and fired the
+                // recovery cascade at an item that had
+                // already ended; with the recovery budget
+                // already spent (the FL-484 shape) that
+                // fell straight through to the terminal
+                // slate the owner read as "no source
+                // available" at an episode transition.
+                // Ended items belong to the item-end paths:
+                // a healthy successor advances natively,
+                // and a successor that STILL has not become
+                // ready past the limit (it may have been
+                // mid-load at the end event itself) gets
+                // the explicit advance here. recoverOrFail
+                // never fires for an ended item.
+                if currentItemEnded {
+                    if let queued = queuedItem,
+                       queued.status != .readyToPlay {
+                        log("FL-485: watchdog — item ep=\(currentIndex + 1) đã HẾT, successor ep=\(currentIndex + 2) vẫn chưa ready sau \(Int(limit))s chờ — advance tường minh, KHÔNG recover")
+                        dropQueuedAndAdvanceExplicitly()
+                    }
+                    waitingSince = nil
+                } else {
+                    log("stall — waiting \(Int(limit))s ở ep=\(currentIndex + 1) tại \(Int(checkpointSeconds))s (khung: \(currentItemFramed ? "giữa tập" : "khởi động"), không tiến triển)")
+                    recoverOrFail(reason: "stall waiting \(Int(limit))s")
+                }
             }
         } else {
             waitingSince = nil
@@ -915,6 +1307,7 @@ final class JoeYtNativePlayerModel: ObservableObject {
 
     private func recoverOrFail(reason: String) {
         guard !terminal, !opInFlight else { return }
+        if deferIfOwnerPaused(reason: reason, loopback: false) { return }
         if recoverySpent {
             // FL-347: the muxed tier stands in front of
             // the terminal door — a spent recovery is
@@ -970,6 +1363,8 @@ final class JoeYtNativePlayerModel: ObservableObject {
                     JoeYtQualityMap.record(pid: self.request.pid,
                                            height: built.height)
                     self.currentItemFramed = false
+                    self.currentItemEnded = false
+                    self.loopbackRetries = 0
                     self.player.replaceCurrentItem(with: item)
                     self.observeCurrentItem(item)
                     // Reconcile the prefetched queue entry
@@ -985,6 +1380,8 @@ final class JoeYtNativePlayerModel: ObservableObject {
                     // semantics.
                     if let queued = self.queuedItem,
                        !self.player.items().contains(where: { $0 === queued }) {
+                        self.queuedStatusObservation?.invalidate()
+                        self.queuedStatusObservation = nil
                         self.queuedItem = nil
                         self.queuedIndex = nil
                         self.queuedPlayable = nil
@@ -1001,7 +1398,7 @@ final class JoeYtNativePlayerModel: ObservableObject {
                     self.advanceUnconfirmedSince = nil
                     self.pausedStallSince = nil
                     self.playStartedAt = Date()
-                    self.player.play()
+                    self.playUnlessOwnerPaused(site: "re-resolve")
                     self.opInFlight = false
                     self.log("re-resolve xong — phát lại ep=\(self.currentIndex + 1) từ \(Int(seekTo))s")
                     // An advance armed while this recovery
@@ -1090,6 +1487,12 @@ final class JoeYtNativePlayerModel: ObservableObject {
               let muxedURL = playable.fallbackDirectURL else { return false }
         muxedSpent = true
         log("lùi muxed 18 — lý do: \(reason)")
+        // FL-484 (2.1.6): the swap is a QUALITY DOWNGRADE
+        // and must never be silent in the log — this
+        // marker names it in one greppable line: the
+        // episode, the tier it fell FROM, the tier it
+        // lands ON. (Log only — no UI change.)
+        log("MUXED-SWAP-DOWNGRADE ep=\(currentIndex + 1): assembly → muxed itag 18 (\(playable.fallbackHeight)p) — lý do: \(reason)")
         // FL-351 (leg 4): the item now playing is the
         // muxed variant — the spoken height follows it.
         currentItemHeight = playable.fallbackHeight
@@ -1105,6 +1508,8 @@ final class JoeYtNativePlayerModel: ObservableObject {
         // item, its bookkeeping must not go stale.
         if let queued = queuedItem,
            !player.items().contains(where: { $0 === queued }) {
+            queuedStatusObservation?.invalidate()
+            queuedStatusObservation = nil
             queuedItem = nil
             queuedIndex = nil
             queuedPlayable = nil
@@ -1118,11 +1523,13 @@ final class JoeYtNativePlayerModel: ObservableObject {
         advanceUnconfirmedSince = nil
         pausedStallSince = nil
         currentItemFramed = false
+        currentItemEnded = false
+        loopbackRetries = 0
         playStartedAt = Date()
         if seekTo > 2 {
             player.seek(to: CMTime(seconds: seekTo, preferredTimescale: 600))
         }
-        player.play()
+        playUnlessOwnerPaused(site: "muxed swap")
         log("muxed swap xong — phát bản muxed ep=\(currentIndex + 1) từ \(Int(seekTo))s")
         return true
     }
@@ -1261,6 +1668,10 @@ final class JoeYtNativePlayerModel: ObservableObject {
             // very episode the owner asked to replay. All
             // three recovery failure exits land here.
             advancePending = false
+            // FL-499 gate R2: a held (or parked) failure
+            // dies with the episode's native life — the
+            // slate's own retry() is the only way back.
+            cancelDeferredFailure(why: "terminal failure — tấm bảng lỗi")
             phase = .failed("Không phát được qua YouTube. Anh bấm Thử lại, hoặc quay lại rồi chọn nguồn khác.")
         }
     }
@@ -1270,7 +1681,15 @@ final class JoeYtNativePlayerModel: ObservableObject {
     func retry() {
         guard !terminal else { return }
         phase = .starting
+        // FL-499 gate R1 F-C1: Thử lại is a play request.
+        ownerPaused = false
+        cancelDeferredFailure(why: "Thử lại (dựng lại từ đầu)")
         recoverySpent = false
+        // FL-485 (2.1.6): the retried item is a fresh
+        // presentation — the ended flag and the loopback
+        // budget reset with the recovery budgets.
+        currentItemEnded = false
+        loopbackRetries = 0
         // FL-347: the owner's retry restores BOTH
         // recovery budgets (same reset points as
         // recoverySpent, spec §4.3.2).
@@ -1356,6 +1775,10 @@ final class JoeYtNativePlayerModel: ObservableObject {
             // supervisor's transition confirmation —
             // prefetch alone never touches currentPlayable.
             self.queuedPlayable = playable
+            // FL-485 (2.1.6): the queued successor carries
+            // a status observation from this moment (see
+            // observeQueuedItem).
+            self.observeQueuedItem(item)
             self.log("prefetch ep=\(nextIndex + 1) đã vào hàng đợi (solver \(metrics.solverMs)ms)")
             // Consume an armed advance — UNLESS a
             // recovery chain holds the gate (review round
@@ -1534,6 +1957,10 @@ final class JoeYtNativePlayerModel: ObservableObject {
                         // prefetch insert — promoted at
                         // the transition confirmation.
                         self.queuedPlayable = playable
+                        // FL-485 (2.1.6): same queued-item
+                        // status observation as the
+                        // prefetch insert.
+                        self.observeQueuedItem(item)
                         self.opInFlight = false
                         self.consumeAdvance()
                     }
@@ -1603,6 +2030,7 @@ final class JoeYtNativePlayerModel: ObservableObject {
 
     private func fireAdvance() {
         guard let queued = queuedItem, player.currentItem !== queued else { return }
+        cancelDeferredFailure(why: "advance sang tập kế")
         player.advanceToNextItem()
         // An advance consumed after the current item had
         // already ENDED (the late-prefetch path) leaves
@@ -1691,6 +2119,201 @@ final class JoeYtNativePlayerModel: ObservableObject {
         return option.locale?.language.languageCode?.identifier ?? "?"
     }
 
+    // MARK: FL-499 — witnesses + owner-pause bookkeeping
+
+    /// FL-499 Brief 2 witness (log-only): the item's
+    /// seekable ranges and duration at item start, so a
+    /// scrub that does not move is attributable from
+    /// DiagLog (empty/indefinite ranges vs. a live
+    /// transport refusing).
+    private func seekWitness(of item: AVPlayerItem?) -> String {
+        guard let item else { return "seekable=none duration=none" }
+        let ranges = item.seekableTimeRanges.map { value -> String in
+            let range = value.timeRangeValue
+            return "\(Self.witnessTime(range.start))–\(Self.witnessTime(range.end))"
+        }
+        return "seekable=[\(ranges.joined(separator: ","))] duration=\(Self.witnessTime(item.duration))"
+    }
+
+    private static func witnessTime(_ time: CMTime) -> String {
+        if time.isIndefinite { return "indefinite" }
+        guard time.isNumeric else { return "invalid" }
+        return String(format: "%.1fs", time.seconds)
+    }
+
+    /// FL-499 gate R1 F-C1: owner-pause bookkeeping from
+    /// the timeControlStatus KVO — the ONLY source since
+    /// Brief 2 deleted the Play/Pause bridge (Siri and CEC
+    /// play/pause both reach AVKit natively).
+    private func trackOwnerPause(_ status: AVPlayer.TimeControlStatus,
+                                 itemHealthy: Bool, atEnd: Bool) {
+        guard !terminal else { return }
+        switch status {
+        case .paused:
+            // No opInFlight exclusion: a native pause during
+            // a stall-triggered rebuild (old item healthy)
+            // is the owner's too, and the rebuild's
+            // completion must honour it. Model-issued
+            // pauses all latch terminal or leave the
+            // starting/playing phases first.
+            if (phase == .starting || phase == .playing),
+               itemHealthy, !atEnd, !currentItemEnded, !ownerPaused {
+                ownerPaused = true
+                log("pause của chủ (ghi nhận) — cứu hộ sẽ không tự phát lại")
+            }
+        case .playing, .waitingToPlayAtSpecifiedRate:
+            if ownerPaused {
+                ownerPaused = false
+            }
+            if deferredFailure != nil {
+                runDeferredFailure(trigger: "resume")
+            }
+        @unknown default:
+            break
+        }
+    }
+
+    /// FL-499 gate R1 F-C1: the funnel's pause gate.
+    /// Returns true when the failure was held.
+    private func deferIfOwnerPaused(reason: String, loopback: Bool) -> Bool {
+        guard ownerPaused else { return false }
+        let itemID = player.currentItem.map(ObjectIdentifier.init)
+        if var held = deferredFailure {
+            if held.episodeIndex != currentIndex || held.itemID != itemID {
+                log("lỗi hoãn cũ (ep=\(held.episodeIndex + 1)) không thuộc item hiện tại — thay bằng lỗi mới của ep=\(currentIndex + 1)")
+                deferredFailure = DeferredFailure(reason: reason, loopback: loopback,
+                                                  episodeIndex: currentIndex, itemID: itemID)
+                return true
+            }
+            // Second failure on the same held item: the
+            // regular cascade outranks the loopback retry
+            // (an origin-class failure is the more severe
+            // reading; a loopback re-present would only
+            // meet it again).
+            let wasLoopback = held.loopback
+            held.loopback = held.loopback && loopback
+            if !loopback { held.reason = reason }
+            deferredFailure = held
+            log("lỗi thứ hai trong lúc đang hoãn (ep=\(currentIndex + 1), \(loopback ? "loopback" : "cascade")) — phân loại thắng: \(held.loopback ? "loopback" : "cascade")\(wasLoopback != held.loopback ? " (đổi từ loopback)" : "")")
+            return true
+        }
+        deferredFailure = DeferredFailure(reason: reason, loopback: loopback,
+                                          episodeIndex: currentIndex, itemID: itemID)
+        log("item lỗi trong lúc chủ pause — hoãn cứu hộ tới lần Play kế (KHÔNG tốn recovery, ep=\(currentIndex + 1), \(loopback ? "loopback" : "cascade")) — \(reason)")
+        return true
+    }
+
+    /// Returns true when the held failure was run or
+    /// parked for the supervisor; false when there was
+    /// none or it was dropped (stamp mismatch).
+    @discardableResult
+    private func runDeferredFailure(trigger: String) -> Bool {
+        guard var pending = deferredFailure, !terminal else { return false }
+        // FL-499 gate R2: only a live surface may recover;
+        // on a slate (.failed / .ended) the held failure is
+        // dropped, never run.
+        guard phase == .starting || phase == .playing else {
+            deferredFailure = nil
+            log("bỏ cứu hộ đã hoãn (trigger=\(trigger)) — pha \(phaseName), không còn mặt phát")
+            return false
+        }
+        // Stamp check: never run against another episode.
+        let itemID = player.currentItem.map(ObjectIdentifier.init)
+        if pending.episodeIndex != currentIndex
+            || (itemID != nil && itemID != pending.itemID) {
+            deferredFailure = nil
+            log("bỏ cứu hộ đã hoãn (trigger=\(trigger)) — dấu ep=\(pending.episodeIndex + 1) không khớp tập/item hiện tại ep=\(currentIndex + 1)")
+            return false
+        }
+        ownerPaused = false
+        guard !opInFlight else {
+            // The funnel would refuse silently: keep the
+            // failure, marked released, for the supervisor
+            // to run once the operation finishes.
+            if !pending.released {
+                pending.released = true
+                deferredFailure = pending
+                log("cứu hộ đã hoãn chưa chạy được (trigger=\(trigger), đang có thao tác) — giữ lại, chạy khi rảnh")
+            }
+            return true
+        }
+        deferredFailure = nil
+        log("chạy cứu hộ đã hoãn (trigger=\(trigger), ep=\(currentIndex + 1), \(pending.loopback ? "loopback" : "cascade")) — \(pending.reason)")
+        if pending.loopback {
+            retryLoopbackItem(reason: pending.reason)
+        } else {
+            recoverOrFail(reason: pending.reason)
+        }
+        return true
+    }
+
+    /// Cancels a held failure at an episode transition
+    /// (or a retry), with a log line.
+    private func cancelDeferredFailure(why: String) {
+        guard let held = deferredFailure else { return }
+        deferredFailure = nil
+        log("huỷ cứu hộ đã hoãn của ep=\(held.episodeIndex + 1) — \(why)")
+    }
+
+    /// FL-499 gate R1 F-C1: every rebuild completion's
+    /// play. A rebuild that lands while the owner has
+    /// paused leaves the player paused; the owner's next
+    /// Play continues from the rebuilt item.
+    private func playUnlessOwnerPaused(site: String) {
+        if ownerPaused {
+            log("\(site): dựng xong trong lúc chủ pause — giữ pause, chờ lần Play kế")
+        } else {
+            player.play()
+        }
+    }
+
+    /// Short phase name for witness lines.
+    var phaseName: String {
+        switch phase {
+        case .starting: return "starting"
+        case .playing: return "playing"
+        case .failed: return "failed"
+        case .ended: return "ended"
+        }
+    }
+
+    private func witnessTimeControl(_ status: AVPlayer.TimeControlStatus, at seconds: Double) {
+        guard status != lastLoggedTimeControl else { return }
+        lastLoggedTimeControl = status
+        let name: String
+        switch status {
+        case .playing: name = "playing"
+        case .paused: name = "paused"
+        case .waitingToPlayAtSpecifiedRate: name = "waiting"
+        @unknown default: name = "unknown(\(status.rawValue))"
+        }
+        let at = seconds.isFinite ? String(format: "%.1f", seconds) : "?"
+        log("timeControlStatus → \(name) @ \(at)s")
+    }
+
+    /// Re-reads the current item's selection about once a
+    /// second (every 2nd supervisor tick), only once the
+    /// item is readyToPlay (its selection groups are then
+    /// loaded, so the synchronous accessor never waits).
+    /// A new item only sets the baseline — its start
+    /// selection is logged at the apply point already.
+    private func witnessMediaSelection() {
+        selectionWitnessTick += 1
+        guard selectionWitnessTick % 2 == 0,
+              let item = player.currentItem,
+              item.status == .readyToPlay else { return }
+        let value = "legible=\(selectionLanguage(of: item, characteristic: .legible)) audible=\(selectionLanguage(of: item, characteristic: .audible))"
+        let id = ObjectIdentifier(item)
+        if selectionWitnessItem != id {
+            selectionWitnessItem = id
+            selectionWitnessValue = value
+            return
+        }
+        guard value != selectionWitnessValue else { return }
+        selectionWitnessValue = value
+        log("media selection \(value) (đổi trong tập, ep=\(currentIndex + 1))")
+    }
+
     private func flashStatus(_ text: String) {
         statusLine = text
         statusTask?.cancel()
@@ -1703,6 +2326,390 @@ final class JoeYtNativePlayerModel: ObservableObject {
 }
 
 // MARK: - Player controller host
+
+/// FL-499 witness: a plain AVPlayerViewController that
+/// LOGS every press it receives and then calls super — it
+/// consumes nothing and intercepts nothing (no gesture is
+/// added: WWDC21 10191, "avoid adding extra gestures to the
+/// player"). Presses AVKit's own subviews handle (e.g. a
+/// bar dismiss) never climb to this level; the design's
+/// §1.7 table reads that case as "no press began line".
+final class JoeYtPlayerController: AVPlayerViewController {
+    var onPress: ((UIPress.PressType) -> Void)?
+
+    override func pressesBegan(_ presses: Set<UIPress>,
+                               with event: UIPressesEvent?) {
+        for press in presses { onPress?(press.type) }
+        super.pressesBegan(presses, with: event)
+    }
+
+    /// FL-499 Brief 2: the host's second witness of the
+    /// end of a modal dismissal (the first is the delegate's
+    /// playerViewControllerDidEndDismissalTransition). The
+    /// host de-duplicates; this observes only — super runs
+    /// first and nothing is changed.
+    var onDismissedDisappear: (() -> Void)?
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if isBeingDismissed { onDismissedDisappear?() }
+    }
+
+    /// Owner-readable press names for witness lines.
+    static func name(of type: UIPress.PressType) -> String {
+        switch type {
+        case .upArrow: return "upArrow"
+        case .downArrow: return "downArrow"
+        case .leftArrow: return "leftArrow"
+        case .rightArrow: return "rightArrow"
+        case .select: return "select"
+        case .menu: return "menu"
+        case .playPause: return "playPause"
+        case .pageUp: return "pageUp"
+        case .pageDown: return "pageDown"
+        default: return "raw\(type.rawValue)"
+        }
+    }
+}
+
+// MARK: - FL-499 Brief 2: modal presentation
+
+/// FL-499 Brief 2 §3: the ONE funnel for every
+/// programmatic route out of the live player. A route
+/// that leaves the player (chain fall-through, detail
+/// hand-back, page fallback) dismisses the modal FIRST
+/// and mutates navigation only in the dismissal's
+/// completion, so no navigation change ever lands while
+/// the modal still covers the screen. Held by the
+/// player view in @State; the host registers itself.
+@MainActor
+final class JoeYtPlayerSurface {
+    weak var host: JoeYtPlayerHost?
+
+    func dismissThen(trigger: String, _ mutate: @escaping @MainActor () -> Void) {
+        if let host {
+            host.dismissPlayer(trigger: trigger, then: mutate)
+        } else {
+            DiagLog.write("YT-PLAY", "đóng player (trigger=\(trigger)) — không có host, đi thẳng")
+            mutate()
+        }
+    }
+}
+
+/// FL-499 Brief 2 §4: the veil's strings, built by the
+/// view from the model exactly as the SwiftUI veil built
+/// them.
+struct JoeYtVeilText: Equatable {
+    var title: String
+    var detail: String
+}
+
+/// FL-499 Brief 2 §4: the veil and the status pill as ONE
+/// non-focusable UIKit overlay, installed in the player
+/// controller's contentOverlayView (between the video and
+/// AVKit's own controls). Plain UIView/UILabel/
+/// UIActivityIndicatorView only — none of them can become
+/// focused — and user interaction is off, so the overlay
+/// takes neither focus nor presses. Metrics mirror the
+/// retired SwiftUI veil/pill (sizes, weights, opacities,
+/// spacing, insets).
+final class JoeYtPlayerOverlayView: UIView {
+    private let veil = UIView()
+    private let spinner = UIActivityIndicatorView(style: .large)
+    private let veilTitle = UILabel()
+    private let veilDetail = UILabel()
+    private let pill = UIView()
+    private let pillLabel = UILabel()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        backgroundColor = .clear
+
+        veil.backgroundColor = .black
+        veil.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(veil)
+        spinner.color = .white
+        veilTitle.font = .systemFont(ofSize: 29, weight: .semibold)
+        veilTitle.textColor = .white
+        veilTitle.textAlignment = .center
+        veilDetail.font = .systemFont(ofSize: 24)
+        veilDetail.textColor = UIColor.white.withAlphaComponent(0.7)
+        veilDetail.textAlignment = .center
+        let stack = UIStackView(arrangedSubviews: [spinner, veilTitle, veilDetail])
+        stack.axis = .vertical
+        stack.alignment = .center
+        stack.spacing = 18
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        veil.addSubview(stack)
+
+        pill.backgroundColor = UIColor.black.withAlphaComponent(0.65)
+        pill.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(pill)
+        pillLabel.font = .systemFont(ofSize: 24, weight: .semibold)
+        pillLabel.textColor = .white
+        pillLabel.translatesAutoresizingMaskIntoConstraints = false
+        pill.addSubview(pillLabel)
+
+        NSLayoutConstraint.activate([
+            veil.leadingAnchor.constraint(equalTo: leadingAnchor),
+            veil.trailingAnchor.constraint(equalTo: trailingAnchor),
+            veil.topAnchor.constraint(equalTo: topAnchor),
+            veil.bottomAnchor.constraint(equalTo: bottomAnchor),
+            stack.centerXAnchor.constraint(equalTo: veil.centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: veil.centerYAnchor),
+            pillLabel.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 22),
+            pillLabel.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -22),
+            pillLabel.topAnchor.constraint(equalTo: pill.topAnchor, constant: 11),
+            pillLabel.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -11),
+            // The SwiftUI pill sat inside the safe area
+            // with .padding(.horizontal, 80) and
+            // .padding(.bottom, 60).
+            pill.leadingAnchor.constraint(equalTo: safeAreaLayoutGuide.leadingAnchor, constant: 80),
+            pill.trailingAnchor.constraint(lessThanOrEqualTo: safeAreaLayoutGuide.trailingAnchor, constant: -80),
+            pill.bottomAnchor.constraint(equalTo: safeAreaLayoutGuide.bottomAnchor, constant: -60),
+        ])
+        apply(veil: nil, statusLine: nil)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        pill.layer.cornerRadius = pill.bounds.height / 2
+    }
+
+    func apply(veil text: JoeYtVeilText?, statusLine: String?) {
+        if let text {
+            veilTitle.text = text.title
+            veilDetail.text = text.detail
+            veil.isHidden = false
+            if !spinner.isAnimating { spinner.startAnimating() }
+        } else {
+            veil.isHidden = true
+            spinner.stopAnimating()
+        }
+        // Same z-order as the SwiftUI ZStack: the pill
+        // above the veil.
+        if let statusLine {
+            pillLabel.text = statusLine
+            pill.isHidden = false
+        } else {
+            pill.isHidden = true
+        }
+    }
+}
+
+/// FL-499 Brief 2 §1: the plain host the representable
+/// returns. A black, non-focusable view; it OWNS the
+/// player controller and presents it modally while the
+/// model's phase is starting/playing, dismisses it on the
+/// failure/end slates. Present and dismiss are each
+/// guarded by state so neither can run twice; a dismissal
+/// the user made (Menu) latches, so the still-playing
+/// phase can never re-present it.
+final class JoeYtPlayerHost: UIViewController {
+    /// Brief 2 §1 names .fullScreen; this build uses
+    /// .overFullScreen (PR deviation D1). UIKit documents
+    /// that .fullScreen REMOVES the presenting controller's
+    /// views once the presentation completes — here that is
+    /// the app's root UIHostingController, i.e. the whole
+    /// SwiftUI tree, router and this player view included,
+    /// whose appearance callbacks then run. Whether SwiftUI
+    /// turns that into onDisappear (→ model.stop(), the
+    /// router's stop(), the root's .task cancellation) is
+    /// undocumented; .overFullScreen keeps the presenter's
+    /// views in place by documented contract, so the model
+    /// lifecycle stays bound to the SwiftUI view, not to the
+    /// modal (Brief 2 invariant). One constant: flipping it
+    /// to .fullScreen is a one-token change.
+    static let presentationStyle: UIModalPresentationStyle = .overFullScreen
+    static let presentationStyleName = "overFullScreen"
+
+    let playerController = JoeYtPlayerController()
+    let overlay = JoeYtPlayerOverlayView()
+    /// Fired once, after a USER dismissal finished.
+    var onUserDismiss: (() -> Void)?
+
+    private var wantsLive = false
+    private var appeared = false
+    /// true from present() until a dismissal is confirmed.
+    private var presented = false
+    /// a programmatic dismissal is in flight.
+    private var dismissing = false
+    /// the user dismissed: never present again.
+    private var userDismissed = false
+    /// F-B1: a route dismissal was asked for — the surface
+    /// is leaving: never present again (the phase may
+    /// still read .playing, so wantsLive stays true).
+    private var routeDismissed = false
+    /// UIKit confirmed the presentation (its completion
+    /// ran). A dismissal asked for before that is held
+    /// and run from the completion — UIKit does not
+    /// honour a dismiss issued mid-presentation.
+    private var presentConfirmed = false
+    private var overlayInstalled = false
+    private var pendingAfterDismiss: [@MainActor () -> Void] = []
+
+    override func loadView() {
+        let root = UIView()
+        root.backgroundColor = .black
+        view = root
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        playerController.modalPresentationStyle = Self.presentationStyle
+        playerController.onDismissedDisappear = { [weak self] in
+            self?.playerDismissalEnded(source: "viewDidDisappear")
+        }
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        appeared = true
+        reconcile()
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        appeared = false
+    }
+
+    func setLive(_ live: Bool) {
+        wantsLive = live
+        reconcile()
+    }
+
+    private func log(_ message: String) {
+        DiagLog.write("YT-PLAY", message)
+    }
+
+    private func installOverlayIfNeeded() {
+        guard !overlayInstalled else { return }
+        playerController.loadViewIfNeeded()
+        guard let container = playerController.contentOverlayView else {
+            log("overlay — contentOverlayView=nil, veil/pill không gắn được")
+            return
+        }
+        overlay.frame = container.bounds
+        overlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        container.addSubview(overlay)
+        overlayInstalled = true
+    }
+
+    func applyOverlay(veil: JoeYtVeilText?, statusLine: String?) {
+        installOverlayIfNeeded()
+        overlay.apply(veil: veil, statusLine: statusLine)
+    }
+
+    private func reconcile() {
+        if wantsLive {
+            guard !presented, !dismissing, !userDismissed, !routeDismissed else { return }
+            guard appeared, view.window != nil else { return }
+            if let other = presentedViewController {
+                log("player modal — chưa present được: đang có \(type(of: other)) che")
+                return
+            }
+            installOverlayIfNeeded()
+            presented = true
+            presentConfirmed = false
+            log("player modal — present (style=\(Self.presentationStyleName))")
+            // Strong self: the completion must run even if
+            // SwiftUI dismantles the host meanwhile (a held
+            // route dismissal waits on it).
+            present(playerController, animated: false) {
+                MainActor.assumeIsolated {
+                    self.presentationFinished()
+                }
+            }
+            if playerController.presentingViewController == nil {
+                // UIKit refused the presentation (it logs
+                // its own reason); nothing is up.
+                log("player modal — present bị UIKit từ chối")
+                presented = false
+            }
+        } else if presented, !dismissing {
+            dismissPlayer(trigger: "slate", then: nil)
+        }
+    }
+
+    /// The programmatic dismissal (trigger = slate | route).
+    /// Runs `then` once the modal is gone; never mutates
+    /// navigation itself.
+    func dismissPlayer(trigger: String, then: (@MainActor () -> Void)?) {
+        // F-B1: latch BEFORE anything runs, so neither the
+        // reconcile() at the end of finishProgrammaticDismiss
+        // nor any later SwiftUI update can re-present over
+        // the destination; with presented=false after it,
+        // dismantle's guard makes no second dismissal.
+        if trigger == "route" { routeDismissed = true }
+        guard presented else {
+            if trigger != "slate" {
+                log("đóng player (trigger=\(trigger)) — modal không mở, đi thẳng")
+            }
+            then?()
+            return
+        }
+        if let then { pendingAfterDismiss.append(then) }
+        guard !dismissing else { return }
+        dismissing = true
+        log("đóng player (trigger=\(trigger))")
+        guard presentConfirmed else {
+            log("player modal — dismiss chờ present hoàn tất")
+            return
+        }
+        performDismiss()
+    }
+
+    /// The modal is up (on screen) or a dismissal of it is
+    /// still pending.
+    var isPlayerPresented: Bool { presented }
+
+    private func presentationFinished() {
+        guard presented else { return }
+        presentConfirmed = true
+        if dismissing { performDismiss() }
+    }
+
+    private func performDismiss() {
+        guard playerController.presentingViewController != nil else {
+            finishProgrammaticDismiss()
+            return
+        }
+        // Strong self, as for present: queued navigation
+        // mutations run from this completion.
+        playerController.dismiss(animated: false) {
+            MainActor.assumeIsolated {
+                self.finishProgrammaticDismiss()
+            }
+        }
+    }
+
+    private func finishProgrammaticDismiss() {
+        guard dismissing else { return }
+        dismissing = false
+        presented = false
+        presentConfirmed = false
+        let work = pendingAfterDismiss
+        pendingAfterDismiss = []
+        for item in work { item() }
+        reconcile()
+    }
+
+    /// End of a dismissal UIKit ran (delegate DidEnd or the
+    /// controller's own viewDidDisappear — first wins). A
+    /// dismissal this host did not start is the user's.
+    func playerDismissalEnded(source: String) {
+        guard presented, !dismissing else { return }
+        presented = false
+        presentConfirmed = false
+        userDismissed = true
+        log("player modal — dismissal của người dùng xong (\(source))")
+        log("menu → đóng player (trigger=menu)")
+        onUserDismiss?()
+    }
+}
 
 /// AVPlayerViewController as the ONLY transport surface:
 /// the OS renders its focus, its panel carries the
@@ -1725,33 +2732,165 @@ private struct JoeYtPlayerControllerView: UIViewControllerRepresentable {
     /// overlay is drawn.
     let hasNextEpisode: Bool
     let onNextEpisode: () -> Void
+    /// leader (owner 2026-11-23: Back "lúc được lúc không …
+    /// giành giựt nhau"): the transport bar's visibility,
+    /// reported up for the press witness lines (Brief 2:
+    /// the SwiftUI exit command it once fed is deleted).
+    var onBarVisibility: ((Bool) -> Void)? = nil
+    /// FL-499 witness: every press the controller receives
+    /// (log-only; the controller always calls super).
+    var onPress: ((UIPress.PressType) -> Void)? = nil
+    /// FL-499 Brief 2 §1: phase starting/playing — the
+    /// modal is up exactly while this is true.
+    let live: Bool
+    /// FL-499 Brief 2 §4: overlay content (nil = hidden).
+    let veil: JoeYtVeilText?
+    let statusLine: String?
+    /// FL-499 Brief 2 §3: the dismissal funnel's link.
+    let surface: JoeYtPlayerSurface
+    /// FL-499 Brief 2 §2: run once a USER dismissal
+    /// (Menu) has finished.
+    let onUserDismiss: () -> Void
 
-    func makeUIViewController(context: Context) -> AVPlayerViewController {
-        let controller = AVPlayerViewController()
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIViewController(context: Context) -> JoeYtPlayerHost {
+        let host = JoeYtPlayerHost()
+        let controller = host.playerController
         controller.player = player
         controller.showsPlaybackControls = true
-        applyMenuItems(to: controller)
-        return controller
+        // opt-2 (Back fix): delegate to LOG the transport
+        // bar's announced visibility; Brief 2 adds the
+        // dismissal callbacks (Coordinator below). Nothing
+        // else is answered, so AVKit's behaviour is
+        // otherwise unchanged.
+        controller.delegate = context.coordinator
+        context.coordinator.host = host
+        context.coordinator.onNextEpisode = onNextEpisode
+        context.coordinator.onBarVisibility = onBarVisibility
+        context.coordinator.pressWitness = onPress
+        controller.onPress = { [weak coordinator = context.coordinator] type in
+            coordinator?.pressWitness?(type)
+        }
+        host.onUserDismiss = onUserDismiss
+        surface.host = host
+        applyMenuItems(to: controller, coordinator: context.coordinator)
+        host.applyOverlay(veil: veil, statusLine: statusLine)
+        host.setLive(live)
+        return host
     }
 
-    func updateUIViewController(_ controller: AVPlayerViewController,
+    func updateUIViewController(_ host: JoeYtPlayerHost,
                                 context: Context) {
+        let controller = host.playerController
         if controller.player !== player {
             controller.player = player
         }
-        applyMenuItems(to: controller)
+        context.coordinator.onNextEpisode = onNextEpisode
+        context.coordinator.onBarVisibility = onBarVisibility
+        context.coordinator.pressWitness = onPress
+        host.onUserDismiss = onUserDismiss
+        surface.host = host
+        applyMenuItems(to: controller, coordinator: context.coordinator)
+        host.applyOverlay(veil: veil, statusLine: statusLine)
+        host.setLive(live)
     }
 
-    private func applyMenuItems(to controller: AVPlayerViewController) {
+    /// FL-499 Brief 2 §3: the surface leaving the tree with
+    /// the modal still up (any navigation change not routed
+    /// through the funnel) is a route dismissal too.
+    static func dismantleUIViewController(_ host: JoeYtPlayerHost,
+                                          coordinator: Coordinator) {
+        guard host.isPlayerPresented else { return }
+        host.dismissPlayer(trigger: "route", then: nil)
+    }
+
+    /// opt-2 (Back fix, owner 2026-11-22: "mở tvb phim
+    /// chạy thì sẽ không bấm được nút back, bấm 3-4 lần nó
+    /// mới work"): pre-fix this re-ASSIGNED a brand-new
+    /// `[UIAction]` to transportBarCustomMenuItems on EVERY
+    /// SwiftUI update of the player view — each phase flip,
+    /// each status-pill flash/clear, each WatchStore
+    /// progress publish (the view observes WatchStore) —
+    /// i.e. several AVKit transport-bar rebuilds in the
+    /// first seconds of every episode, exactly the window
+    /// in which the owner's Menu presses went unanswered.
+    /// The normal-film AVPlayerViewController host (whose
+    /// update is empty) never does this, and its Back is
+    /// device-proven. Now the items are assigned only when
+    /// the item's PRESENCE changes; the action calls
+    /// through the coordinator, so it always runs the
+    /// latest closure. Same bar, same title, same action.
+    private func applyMenuItems(to controller: AVPlayerViewController,
+                                coordinator: Coordinator) {
+        guard coordinator.appliedHasNext != hasNextEpisode else { return }
+        coordinator.appliedHasNext = hasNextEpisode
         if hasNextEpisode {
             controller.transportBarCustomMenuItems = [
-                UIAction(title: "Tập tiếp theo") { _ in onNextEpisode() }
+                UIAction(title: "Tập tiếp theo") { [weak coordinator] _ in
+                    // UIKit runs action handlers on main;
+                    // assumeIsolated states that for the
+                    // @MainActor coordinator under Swift 6.
+                    MainActor.assumeIsolated {
+                        coordinator?.onNextEpisode?()
+                    }
+                }
             ]
         } else if !controller.transportBarCustomMenuItems.isEmpty {
             controller.transportBarCustomMenuItems = []
         }
     }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        /// nil = nothing assigned yet (first apply always runs).
+        var appliedHasNext: Bool?
+        var onNextEpisode: (() -> Void)?
+        var onBarVisibility: ((Bool) -> Void)?
+        /// FL-499 witness sink (refreshed on every update,
+        /// so it always logs the view's current state).
+        var pressWitness: ((UIPress.PressType) -> Void)?
+
+        /// FL-499 Brief 2: the host whose modal this
+        /// delegate reports on.
+        weak var host: JoeYtPlayerHost?
+
+        func playerViewController(
+            _ playerViewController: AVPlayerViewController,
+            willTransitionToVisibilityOfTransportBar visible: Bool,
+            with _: AVPlayerViewControllerAnimationCoordinator
+        ) {
+            DiagLog.write("YT-PLAY", "transport bar \(visible ? "hiện" : "ẩn")")
+            onBarVisibility?(visible)
+        }
+
+        /// FL-499 Brief 2 §2 (tvOS-only delegate member):
+        /// AVKit asks before it dismisses itself on Menu.
+        /// Witness only — the answer is AVKit's documented
+        /// default (true), so the dismissal is UIKit's own.
+        func playerViewControllerShouldDismiss(
+            _ playerViewController: AVPlayerViewController
+        ) -> Bool {
+            DiagLog.write("YT-PLAY", "player modal — AVKit hỏi dismiss → đồng ý")
+            return true
+        }
+
+        /// FL-499 Brief 2 §2 (tvOS-only delegate member):
+        /// the dismissal finished. The host classifies it —
+        /// its own programmatic dismissals (slate/route) are
+        /// already accounted for and are ignored there.
+        func playerViewControllerDidEndDismissalTransition(
+            _ playerViewController: AVPlayerViewController
+        ) {
+            host?.playerDismissalEnded(source: "delegate DidEnd")
+        }
+    }
 }
+
+/// Swift 6: the same SE-0470 main-actor isolated
+/// conformance PlayerController.Coordinator uses (see the
+/// note there) — AVKit calls the delegate on main only.
+extension JoeYtPlayerControllerView.Coordinator: @MainActor AVPlayerViewControllerDelegate {}
 
 // MARK: - Player view
 
@@ -1765,10 +2904,17 @@ struct JoeYtNativePlayerView: View {
     @EnvironmentObject private var watch: WatchStore
     @Environment(\.joeTheme) private var theme
     @StateObject private var model: JoeYtNativePlayerModel
+    /// leader: last transport-bar visibility AVKit
+    /// announced (the bar announces "hiện" as the player
+    /// opens, so the initial value is true).
+    @State private var transportBarVisible = true
     @FocusState private var retryFocused: Bool
     /// FL-353 sweep (2.0.45 gate round 5, C5-3): the end
     /// slate's back button focus.
     @FocusState private var endFocused: Bool
+    /// FL-499 Brief 2 §3: the dismissal funnel's link to
+    /// the modal host (one per player view).
+    @State private var surface = JoeYtPlayerSurface()
 
     init(request: JoeYtPlayRequest, firstPlayable: JoeYtPlayable,
          onPageFallback: (() -> Void)? = nil) {
@@ -1781,26 +2927,35 @@ struct JoeYtNativePlayerView: View {
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            // The controller is in the tree ONLY while it
-            // is the live surface (starting/playing). On
-            // the failure/end slates it leaves the tree, so
-            // the slate's button is the only focusable
-            // thing on screen — an AVPlayerViewController
-            // left mounted under an overlay is a focus
-            // trap (the 2026-11-20 11:15 lesson).
-            if model.phase == .starting || model.phase == .playing {
-                JoeYtPlayerControllerView(
-                    player: model.player,
-                    hasNextEpisode: model.hasNextEpisode,
-                    onNextEpisode: { model.requestAdvance(trigger: "menu") })
-                    .ignoresSafeArea()
-            }
-            if model.phase == .starting {
-                veil
-            }
-            if let line = model.statusLine {
-                statusPill(line)
-            }
+            // FL-499 Brief 2 §1: the host is mounted for
+            // the player view's whole life (a plain black,
+            // non-focusable UIViewController); it PRESENTS
+            // the AVPlayerViewController modally while the
+            // phase is starting/playing and dismisses it on
+            // the failure/end slates, so the slate's button
+            // is the only focusable thing on screen then —
+            // the 2026-11-20 11:15 lesson is kept by the
+            // dismissal instead of by unmounting. Unmounting
+            // the host itself would orphan a presented modal.
+            JoeYtPlayerControllerView(
+                player: model.player,
+                hasNextEpisode: model.hasNextEpisode,
+                onNextEpisode: { model.requestAdvance(trigger: "menu") },
+                onBarVisibility: { transportBarVisible = $0 },
+                onPress: { type in
+                    DiagLog.write("YT-PLAY", "press began type=\(JoeYtPlayerController.name(of: type)) bar=\(transportBarVisible ? "hiện" : "ẩn") phase=\(model.phaseName) hasNext=\(model.hasNextEpisode)")
+                },
+                live: model.phase == .starting || model.phase == .playing,
+                veil: model.phase == .starting ? veilText : nil,
+                statusLine: model.statusLine,
+                surface: surface,
+                // FL-499 Brief 2 §2: the ONLY exit from the
+                // live player — UIKit's own modal dismissal
+                // (Menu), reported by the host once it has
+                // finished; the host logs
+                // "menu → đóng player (trigger=menu)".
+                onUserDismiss: { nav.ytPlayer = nil })
+                .ignoresSafeArea()
             if model.phase == .ended {
                 endSlate
             }
@@ -1808,68 +2963,47 @@ struct JoeYtNativePlayerView: View {
                 failureSlate(text)
             }
         }
-        // Menu closes THIS player back to the detail (the
-        // house own-root construction). In the end phase
-        // the exit is logged in the §8.3 slate family form
-        // (the button path logs its own trigger=nút line).
-        .onExitCommand {
-            if model.phase == .ended {
-                DiagLog.write("YT-PLAY", "slate end — về detail (trigger=menu)")
-            }
-            nav.ytPlayer = nil
-        }
+        // FL-499 Brief 2 §2: NO .onExitCommand and NO
+        // .onPlayPauseCommand here any more. While the
+        // player is live it is a modal AVPlayerViewController
+        // and AVKit owns Menu (bar dismiss, then its own
+        // dismissal) and Play/Pause natively. On the slates
+        // (modal dismissed) Menu climbs to the root's
+        // handler, which closes this layer.
         .onAppear {
             model.attachStore(watch)
-            model.onPageFallback = onPageFallback
-            model.onFallThrough = { route in
-                nav.ytPlayer = nil
-                nav.ytDetail = nil
-                nav.movie = route
+            // FL-499 Brief 2 §3: every route out of the live
+            // player dismisses the modal FIRST, then mutates.
+            model.onPageFallback = { [surface] in
+                surface.dismissThen(trigger: "route") {
+                    onPageFallback?()
+                }
             }
-            model.onDetailFallThrough = { token in
-                nav.ytPlayer = nil
-                nav.ytChainPlay = token
+            model.onFallThrough = { [surface] route in
+                surface.dismissThen(trigger: "route") {
+                    nav.ytPlayer = nil
+                    nav.ytDetail = nil
+                    nav.movie = route
+                }
+            }
+            model.onDetailFallThrough = { [surface] token in
+                surface.dismissThen(trigger: "route") {
+                    nav.ytPlayer = nil
+                    nav.ytChainPlay = token
+                }
             }
         }
         .task { model.start() }
         .onDisappear { model.stop() }
     }
 
-    /// The veil (Sony lesson 2's shape, the page player's
-    /// own construction): the owner never sees a dead
-    /// surface — this slate, then film.
-    private var veil: some View {
-        ZStack {
-            Color.black
-            VStack(spacing: 18) {
-                ProgressView()
-                    .tint(.white)
-                Text("Đang mở phim…")
-                    .font(.system(size: 29, weight: .semibold))
-                    .foregroundStyle(.white)
-                Text("\(request.seriesTitle) · \(model.episodeLabel)\(model.startingQualityLabel.isEmpty ? "" : " · \(model.startingQualityLabel)")")
-                    .font(.system(size: 24))
-                    .foregroundStyle(.white.opacity(0.7))
-            }
-        }
-        .ignoresSafeArea()
-    }
-
-    private func statusPill(_ line: String) -> some View {
-        VStack {
-            Spacer()
-            HStack {
-                Text(line)
-                    .font(.system(size: 24, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 22)
-                    .padding(.vertical, 11)
-                    .background(Capsule().fill(Color.black.opacity(0.65)))
-                Spacer()
-            }
-        }
-        .padding(.horizontal, 80)
-        .padding(.bottom, 60)
+    /// FL-499 Brief 2 §4: the veil's strings — the retired
+    /// SwiftUI veil's exact text, now drawn by the UIKit
+    /// overlay inside the player's contentOverlayView.
+    private var veilText: JoeYtVeilText {
+        JoeYtVeilText(
+            title: "Đang mở phim…",
+            detail: "\(request.seriesTitle) · \(model.episodeLabel)\(model.startingQualityLabel.isEmpty ? "" : " · \(model.startingQualityLabel)")")
     }
 
     private var endSlate: some View {

@@ -730,10 +730,16 @@ struct JoeTVBView: View {
                             ytRailSections(snapshot)
                         }
                         pcAppendSections(catalog)
-                    } header: {
-                        tvbContextStrip(catalog)
                     }
-                    .background(theme.bg)
+                    // claude/opt-pc-shots (owner 2026-12-04: "cái title ở đây
+                    // không cần" — the focused card already names the film):
+                    // no pinned context strip; rails fade under the bar instead.
+                    // claude/opt-2 (FL-457, owner ruling): the
+                    // Section's plain Ink fill is removed — it
+                    // cut the full-screen page backdrop at the
+                    // hero's foot; the rails sit on the page
+                    // scrim's near-full Ink, as on the other
+                    // three homes.
                 } else if loadFailed {
                     Text("Không tải được danh sách TVB.")
                         .font(JoePCType.outfit(29))
@@ -763,6 +769,11 @@ struct JoeTVBView: View {
             .padding(.bottom, 64)
             }
             .joePCBarInset()
+            // claude/opt-pc-shots: content dissolves under the bar (no band).
+            .joePCTopFade()
+            // claude/opt-2 (FL-457): the full-screen backdrop behind
+            // the whole page (Private Cinema only; see JoePrivateCinema).
+            .joePCPageBackdrop(tvbBackdrop)
             .onChange(of: topScrollSignal) { _, _ in
                 proxy.scrollTo("joeTVBHomeTop", anchor: .top)
             }
@@ -1020,19 +1031,20 @@ struct JoeTVBView: View {
     /// placement is replaced by this hero-zone layer.
     private func tvbHeroBlock(_ catalog: TVBCatalog) -> some View {
         ZStack(alignment: .bottomLeading) {
-            JoeCinemaBackdropLayer(controller: tvbBackdrop)
+            // claude/opt-2 (FL-457): the stage is TEXT-ONLY — the
+            // backdrop and its scrims moved to page level
+            // (joePCPageBackdrop on the scroll view). This clear
+            // spacer keeps the stage's full-width frame, so the
+            // text, the tagline anchor and the strip below sit
+            // exactly where they did.
+            Color.clear
                 .frame(maxWidth: .infinity)
-                // FIX-214 (DESIGN-PASS-214 §1a): stage
-                // 485 → 560, as on the Phim hero.
                 .frame(height: 560)
-                .clipped()
             // FIX-214 (FULL-THEME-AUDIT-214 Phần C họ 1):
             // the design's Ink scrims (JoeCinemaScrims),
             // shared by all three heroes — the shipped
             // pair was the same BLACK-gradient family as
             // the Phim hero's.
-            Rectangle().fill(JoeCinemaScrims.left)
-            Rectangle().fill(JoeCinemaScrims.bottom)
             // FIX-213 (Fault 8): NO top scrim — the
             // design draws exactly two scrims on this
             // stage (left + bottom); the third one that
@@ -1415,69 +1427,6 @@ struct JoeTVBView: View {
         }
     }
 
-    /// The PC context strip (WS-H): the pinned Section
-    /// header — the focused title · its meta · its rail ·
-    /// "Dãy NN/TT · ↑ để trở lại", derived from the
-    /// existing cardFocus memory. (FIX-6: this view now
-    /// HAS a hero and a CW rail — both derive from the
-    /// same cardFocus memory and the same visible-rail
-    /// list; the strip's rest state still names the
-    /// section itself.)
-    private func tvbContextStrip(_ catalog: TVBCatalog) -> some View {
-        let info = tvbContextInfo(catalog)
-        return HStack(alignment: .center, spacing: 14) {
-            // FIX-8 / C-R4-2: the drawn composition
-            // (delivery-joetv-TVBManyRails-browse.png) —
-            // left column: the surface eyebrow in small
-            // caps ABOVE the title, the meta riding the
-            // title's baseline beside it.
-            VStack(alignment: .leading, spacing: 4) {
-                Text("TVB / ĐANG KHÁM PHÁ")
-                    .font(JoePCType.outfit(15, weight: .medium))
-                    .tracking(3.6)
-                    .foregroundStyle(theme.heroMeta)
-                    .lineLimit(1)
-                HStack(alignment: .firstTextBaseline, spacing: 14) {
-                    // FIX-4 / C4: the spec's strip title is 34/500.
-                    // GATE-213 R1 Lens 3: the family is
-                    // Bricolage (RECALC-SPEC §2.3), meta
-                    // Outfit 20/400.
-                    Text(info.title)
-                        .font(JoePCType.display(34, weight: .medium))
-                        .foregroundStyle(theme.text)
-                        .lineLimit(1)
-                    if !info.meta.isEmpty {
-                        Text(info.meta)
-                            .font(JoePCType.outfit(20))
-                            .foregroundStyle(theme.meta)
-                            .lineLimit(1)
-                    }
-                }
-            }
-            Spacer()
-            // FIX-8 / C-R4-2: right side is the drawing's
-            // TWO-LINE block — rail name over the Dãy
-            // line, right-aligned (values unchanged from
-            // tvbContextInfo's derivations).
-            VStack(alignment: .trailing, spacing: 4) {
-                if !info.railName.isEmpty {
-                    Text(info.railName)
-                        .font(JoePCType.outfit(22))
-                        .foregroundStyle(theme.heroMeta)
-                        .lineLimit(1)
-                }
-                Text(info.railLine)
-                    .font(JoePCType.outfit(22))
-                    .foregroundStyle(theme.meta)
-                    .lineLimit(1)
-            }
-        }
-        .padding(.leading, 14)
-        .padding(.trailing, 14)
-        .frame(height: 88)
-        .frame(maxWidth: .infinity)
-        .background(theme.bg)
-    }
 
     /// The strip's content for the TVB home: resolve the
     /// focused card ("scope|tmdbId" for catalogue cards,
@@ -1663,6 +1612,21 @@ struct JoeTVBView: View {
         var id: String { scope }
     }
 
+    /// claude/opt-2 (FL-447 R4): railSpecs(catalog) is a pure
+    /// function of the catalogue, and `catalog` is assigned
+    /// exactly once (loadCatalog's guard), yet the strip, the
+    /// tagline, the rails and the focus handler each rebuilt
+    /// it — decade grouping, four sorts and an actor index
+    /// over every displayed title — about seven times per
+    /// focus step. The first build is kept here and returned
+    /// while the catalogue key still matches. A reference
+    /// box, so filling it inside body is not a state write.
+    private final class RailSpecsMemo {
+        var key: String?
+        var specs: [RailSpec] = []
+    }
+    @State private var railSpecsMemo = RailSpecsMemo()
+
     /// The five pipeline rails in build order, then the
     /// Idea 1 rich shelves (2.0.25: decade shelves, Trọn bộ,
     /// Hay nhất, Nhiều phần — computed below from the
@@ -1670,6 +1634,16 @@ struct JoeTVBView: View {
     /// audit order. A rail renders only when it resolves to
     /// at least one displayed title.
     private func railSpecs(_ catalog: TVBCatalog) -> [RailSpec] {
+        let key = "\(catalog.version)|\(catalog.generatedAt)|\(catalog.titles.count)"
+        if railSpecsMemo.key == key { return railSpecsMemo.specs }
+        let built = buildRailSpecs(catalog)
+        railSpecsMemo.key = key
+        railSpecsMemo.specs = built
+        return built
+    }
+
+    /// The pre-opt-2 railSpecs body, verbatim.
+    private func buildRailSpecs(_ catalog: TVBCatalog) -> [RailSpec] {
         var specs = [
             RailSpec(scope: "dangHot", title: "🔥 Đang hot",
                      ids: catalog.rails.dangHot),
@@ -2288,6 +2262,28 @@ struct JoeTVBSearchView: View {
             resultsArea
                 .focusSection()
         }
+        // FL-657 (2.1.11): the bar clearance + the PC
+        // frame, mirrored from JoeSearchView (FIX-214
+        // B8) — this layer carried NEITHER, so under
+        // Private Cinema its field row stood at the
+        // ambient frame's top, inside the raised shell
+        // bar's 148 band: the search field painted
+        // across the pill labels and the Quay lại button
+        // over the bar's right end (owner photo,
+        // 2026-12-02: "Thanh tìm kiếm vùng tvb bị
+        // chồng"). The values are the sibling search
+        // layer's own branches: +14 horizontal over the
+        // ambient 80 (the drawn x94 frame), and the
+        // joePCBarInset arithmetic (bar height − the 60
+        // the safe area already grants) on top, so the
+        // field row sits in its own band below the bar.
+        // Legacy themes keep the ambient frame exactly
+        // (their shell is a VStack — bar above content).
+        .padding(.horizontal, theme.id == .privateCinema ? 14 : 0)
+        // claude/opt-pc-shots: full bar height from the safe
+        // top (bar band y60–208; see JoeSearch).
+        .padding(.top, theme.id == .privateCinema
+                 ? joePCBarHeight : 0)
         // v2.0.17: strip edits search live (no debounce —
         // the snapshot is on-device; runSearch is sync).
         .onChange(of: query) { _, _ in liveSearch() }
@@ -2342,7 +2338,14 @@ struct JoeTVBSearchView: View {
                     ytResultsGrid
                 }
             }
+            // claude/opt-2 (owner: focus frames cut at the
+            // edge): inset 16 + scroll widened 16, horizontally
+            // only, so the outermost card's ring + scale fit
+            // inside the clip (net geometry 0; the v2.0.16
+            // vertical clip rule below stands).
+            .padding(.horizontal, 16)
         }
+        .padding(.horizontal, -16)
         // v2.0.16: CLIPS at its frame, like the JoeSearch
         // grid it was templated from — this copy kept the
         // .scrollClipDisabled() the search fix removed, so

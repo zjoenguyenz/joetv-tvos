@@ -201,16 +201,19 @@ struct JoeTorrentHome: View {
                                 // double-inset the rail to
                                 // 108).
                                 favRail
-                            } header: {
-                                torContextStrip
                             }
-                            // v2.1.1 (WS-I; FIX-6): the
-                            // rails' Section sits on plain
-                            // Ink — the backdrop lives in
-                            // the hero block above the
-                            // Section, never under the
-                            // rails while browsing.
-                            .background(theme.bg)
+                            // claude/opt-pc-shots (owner 2026-12-04: "cái title ở đây
+                            // không cần" — the focused card already names the film):
+                            // no pinned context strip; rails fade under the bar instead.
+                            // claude/opt-2 (FL-457, owner
+                            // ruling): the Section's plain
+                            // Ink fill (v2.1.1 WS-I/FIX-6)
+                            // is removed — it cut the
+                            // full-screen page backdrop at
+                            // the hero's foot. The rails
+                            // now sit on the page scrim's
+                            // near-full Ink, as on Trang
+                            // chủ and Phim.
                             // FIX-213 (Fault 7): the
                             // design's bottom margin (64)
                             // — this shared stack's own
@@ -288,6 +291,11 @@ struct JoeTorrentHome: View {
                 .padding(.top, theme.id == .privateCinema ? -joePCBarHeight : 0)
             }
             .joePCBarInset()
+            // claude/opt-pc-shots: content dissolves under the bar (no band).
+            .joePCTopFade()
+            // claude/opt-2 (FL-457): the full-screen backdrop behind
+            // the whole page (Private Cinema only; see JoePrivateCinema).
+            .joePCPageBackdrop(torBackdrop)
             // v2.1.1 (FIX-6): WS-I's ScrollView-background
             // backdrop placement is REMOVED — the shared
             // controller's layer now lives inside the PC
@@ -656,18 +664,19 @@ struct JoeTorrentHome: View {
     private var torHeroBlock: some View {
         if let resolved = torHeroDisplayResolved() {
             ZStack(alignment: .bottomLeading) {
-                JoeCinemaBackdropLayer(controller: torBackdrop)
+                // claude/opt-2 (FL-457): the stage is TEXT-ONLY — the
+                // backdrop and its scrims moved to page level
+                // (joePCPageBackdrop on the scroll view). This clear
+                // spacer keeps the stage's full-width frame, so the
+                // text, the tagline anchor and the strip below sit
+                // exactly where they did.
+                Color.clear
                     .frame(maxWidth: .infinity)
-                    // FIX-214 (DESIGN-PASS-214 §1a):
-                    // stage 485 → 560, as on the Phim hero.
                     .frame(height: 560)
-                    .clipped()
                 // FIX-214 (FULL-THEME-AUDIT-214 Phần C họ
                 // 1): the design's Ink scrims
                 // (JoeCinemaScrims), shared by all three
                 // heroes.
-                Rectangle().fill(JoeCinemaScrims.left)
-                Rectangle().fill(JoeCinemaScrims.bottom)
                 // FIX-213 (Fault 8): NO top scrim — the
                 // design draws exactly two scrims on this
                 // stage (left + bottom); the third one
@@ -1285,66 +1294,6 @@ struct JoeTorrentHome: View {
         }
     }
 
-    /// The PC context strip (WS-H): the pinned Section
-    /// header — focused title · year · its rail · "Dãy
-    /// NN/TT · ↑ để trở lại", from the existing focus
-    /// memory. This view has no hero (WS-H mapping §5
-    /// flag); the strip's rest state names the section.
-    private var torContextStrip: some View {
-        let info = torContextInfo
-        return HStack(alignment: .center, spacing: 14) {
-            // FIX-8 / C-R4-2: the drawn composition
-            // (delivery-joetv-TorrentManyRails-browse.png)
-            // — left column: the surface eyebrow in small
-            // caps ABOVE the title, the meta riding the
-            // title's baseline beside it.
-            VStack(alignment: .leading, spacing: 4) {
-                Text("TORRENT / ĐANG KHÁM PHÁ")
-                    .font(JoePCType.outfit(15, weight: .medium))
-                    .tracking(3.6)
-                    .foregroundStyle(theme.heroMeta)
-                    .lineLimit(1)
-                HStack(alignment: .firstTextBaseline, spacing: 14) {
-                    // FIX-5 / Lens C Finding 1 (C4): the spec's strip title is 34/500.
-                    // GATE-213 R1 Lens 3: the family is
-                    // Bricolage (RECALC-SPEC §2.3), meta
-                    // Outfit 20/400.
-                    Text(info.title)
-                        .font(JoePCType.display(34, weight: .medium))
-                        .foregroundStyle(theme.text)
-                        .lineLimit(1)
-                    if !info.meta.isEmpty {
-                        Text(info.meta)
-                            .font(JoePCType.outfit(20))
-                            .foregroundStyle(theme.meta)
-                            .lineLimit(1)
-                    }
-                }
-            }
-            Spacer()
-            // FIX-8 / C-R4-2: right side is the drawing's
-            // TWO-LINE block — rail name over the Dãy
-            // line, right-aligned (values unchanged from
-            // torContextInfo's derivations).
-            VStack(alignment: .trailing, spacing: 4) {
-                if !info.railName.isEmpty {
-                    Text(info.railName)
-                        .font(JoePCType.outfit(22))
-                        .foregroundStyle(theme.heroMeta)
-                        .lineLimit(1)
-                }
-                Text(info.railLine)
-                    .font(JoePCType.outfit(22))
-                    .foregroundStyle(theme.meta)
-                    .lineLimit(1)
-            }
-        }
-        .padding(.leading, 14)
-        .padding(.trailing, 14)
-        .frame(height: 88)
-        .frame(maxWidth: .infinity)
-        .background(theme.bg)
-    }
 
     /// The strip's content for the torrent home: resolve
     /// the focused meta ("torCat:…|metaId" /
@@ -1596,6 +1545,9 @@ struct JoeTorrentDetail: View {
     /// Cleared by any focusedRow change (the .onChange
     /// stage in body below).
     @State private var exitArmed = false
+    /// FL-656 (second half): the entry landing's one-shot
+    /// guard — see landEntryFocus().
+    @State private var didLandEntryFocus = false
     @FocusState private var focusedRow: String?
 
     private var meta: TorMeta { route.meta }
@@ -1663,7 +1615,51 @@ struct JoeTorrentDetail: View {
         // FIX-213 (Fault 1): any focus change on this
         // screen disarms the Menu exit (see exitArmed).
         .onChange(of: focusedRow) { _, _ in exitArmed = false }
+        // FL-656 (second half): if this view instance
+        // survives a route swap (a new torrent detail
+        // taking this one's slot in the root layer), the
+        // entry landing re-arms and lands on the NEW
+        // title's favourite button.
+        .onChange(of: meta.id) { _, _ in
+            didLandEntryFocus = false
+            landEntryFocus()
+        }
         .defaultFocus($focusedRow, "fav")
+    }
+
+    /// FL-656 (second half; owner order 2026-12-03 00:01
+    /// CST — "khi vào chi tiết phim torrent, focus sẽ rơi
+    /// vào yêu thích liền / Từ đó anh sẽ dễ dàng thấy để
+    /// điều hướng"): the deterministic entry landing.
+    /// This page's ONLY landing declaration was the
+    /// appearance-time .defaultFocus($focusedRow, "fav")
+    /// above — the construction JoeMovieDetail's v2.0.29
+    /// note convicts: an appearance-time default can
+    /// resolve to nothing the owner can see or steer
+    /// from. On device (2.1.11, cast stops declared) the
+    /// entry focus still parked OFF the favourite button
+    /// with no visible ring: DOWN wandered ~5–6 stops
+    /// before focus surfaced, LEFT surfaced at the cast
+    /// — the owner's verdict: "Nó không khắc phục lỗi".
+    /// The house fix is a FocusState WRITE at first
+    /// paint — JoeMovieDetail.landInitialFocus and
+    /// JoeActorPage.landInitialFocus are this exact
+    /// mechanism. The favourite button is the right
+    /// target: it exists at first paint in all three
+    /// bodies (hero / ultraPanel / cinemaTorHeader) and
+    /// is never disabled, so the write always has a live
+    /// target, and it is the page's declared first
+    /// element — DOWN from it reaches the cast in one
+    /// press (the 2.1.11 declaration), exactly the
+    /// visible start point the owner ordered. One-shot
+    /// per visit (the guard), so it never steals focus
+    /// back; the .defaultFocus declaration stays as the
+    /// appearance-time claim beneath the write, exactly
+    /// as JoeMovieDetail keeps its own.
+    private func landEntryFocus() {
+        guard !didLandEntryFocus else { return }
+        didLandEntryFocus = true
+        focusedRow = "fav"
     }
 
     private var standardBody: some View {
@@ -1972,7 +1968,8 @@ struct JoeTorrentDetail: View {
     @ViewBuilder
     private var cinemaStreamSection: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Divider()
+            // claude/opt-pc-shots: no hairline above the
+            // source block (owner 2026-12-04, as on the detail).
             Text("Chọn nguồn phát")
                 // FIX-214: the unified source-heading
                 // decision (see pcSourceBlock in
@@ -2308,20 +2305,22 @@ struct JoeTorrentDetail: View {
                                 .font(theme.id == .privateCinema
                                       ? JoePCType.outfit(25, weight: selected ? .semibold : .medium)
                                       : .system(size: 25, weight: selected ? .semibold : .medium))
-                                .foregroundStyle(selected ? theme.onAccent : theme.text)
+                                .foregroundStyle(selected && !rowFocused ? theme.onAccent : theme.text)
                                 .lineLimit(1)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.horizontal, 18)
                                 .padding(.vertical, 12)
+                                // claude/opt-2 (FL-422): selected
+                                // fill only while NOT focused.
                                 .background(RoundedRectangle(cornerRadius: theme.rField)
-                                    .fill(selected ? theme.accent
+                                    .fill(selected && !rowFocused ? theme.accent
                                           : theme.surface2))
                                 .overlay(RoundedRectangle(cornerRadius: theme.rField)
                                     .strokeBorder(rowFocused
                                                   && theme.id != .privateCinema
                                                   ? (theme.id == .posterWall && selected
                                                      ? Color.white : theme.focus)
-                                                  : (selected ? .clear : theme.stroke),
+                                                  : (selected && !rowFocused ? .clear : theme.stroke),
                                                   lineWidth: rowFocused
                                                     && theme.id != .privateCinema
                                                     ? theme.ringWidth : 1.5))
@@ -2590,6 +2589,12 @@ struct JoeTorrentDetail: View {
     // MARK: - Loading + playing
 
     private func load() async {
+        // FL-656 (second half): the entry landing write
+        // runs FIRST, before any await — the favourite
+        // button is in the tree from the first frame, so
+        // focus rests on it from the first paint (see
+        // landEntryFocus).
+        landEntryFocus()
         // v2.0.28 (FIX4 fix 3, face c): the cast fetch runs
         // beside the videos/streams loads, never in front of
         // them — the row appears when it lands.
@@ -2667,6 +2672,11 @@ struct JoeTorrentDetail: View {
                         JoeTorNameLabel(name: member.name)
                     }
                     .joeCardButton()
+                    // FL-656 (2.1.11): the declared focus
+                    // identity — see torCastRow's note. The
+                    // credits buttons were this page's only
+                    // anonymous stops.
+                    .focused($focusedRow, equals: "cast|" + "\(member.id)")
                 }
             }
         }
@@ -2693,6 +2703,26 @@ struct JoeTorrentDetail: View {
                             JoeTorCastCellLabel(member: member)
                         }
                         .joeCardButton()
+                        // FL-656 (2.1.11): the cast stops
+                        // were the ONLY focusables on this
+                        // page with no declared focus
+                        // identity — the favourite button,
+                        // the episode chips, the stream rows
+                        // and the retry buttons are all bound
+                        // to focusedRow, and the Phim detail
+                        // binds its cast cells to a dedicated
+                        // FocusState (JoeMovieDetail's
+                        // focusedCast). In this fully
+                        // declared environment the anonymous
+                        // cast buttons were landed on only
+                        // incidentally: the owner, pulling
+                        // focus DOWN from the title block,
+                        // had to press many times before
+                        // focus reached the actor names
+                        // (2026-12-02). The binding declares
+                        // the cast in the page's own order —
+                        // header → cast → episodes → streams.
+                        .focused($focusedRow, equals: "cast|" + "\(member.id)")
                     }
                 }
             }

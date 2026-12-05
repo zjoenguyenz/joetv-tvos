@@ -220,8 +220,14 @@ struct JoeSearchView: View {
         // grants) as a top padding. Legacy themes keep
         // the ambient frame exactly.
         .padding(.horizontal, theme.id == .privateCinema ? 14 : 0)
+        // claude/opt-pc-shots (simulator capture 2026-12-04):
+        // the shell's PC bar sits INSIDE the 60 pt safe area
+        // (band y60–208, nav centred at y134), so "bar − 60"
+        // started the headline at y148, under the nav text.
+        // The clearance is the full bar height from the safe
+        // top (content at y208), like the homes' inset.
         .padding(.top, theme.id == .privateCinema
-                 ? joePCBarHeight - 60 : 0)
+                 ? joePCBarHeight : 0)
         // v2.1.1 (WS-E): the discovery grid's data — one
         // trending-file load per search-layer appearance,
         // PC only (loadDiscovery guards the theme itself).
@@ -427,7 +433,16 @@ struct JoeSearchView: View {
                 .padding(.vertical, 8)
                 .padding(.horizontal, 4)
             }
+            // claude/opt-2 (owner photo 2026-11-22: "bị cắt
+            // khung"): the focused card's outset ring + scale
+            // reach past this scroll view's clipping frame, so the
+            // outermost card lost part of its frame. The content
+            // is inset 16 and the scroll view widened by the same
+            // 16 on both sides: the clip edge moves out, every
+            // card stays exactly where it was (net geometry 0).
+            .padding(.horizontal, 16)
         }
+        .padding(.horizontal, -16)
     }
 
     private func pcDiscoveryCard(_ meta: TorMeta) -> some View {

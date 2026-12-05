@@ -97,8 +97,10 @@ struct JoeTVSection: View {
                 // section was one of the three surfaces
                 // the 2.1.3 clearance sweep missed.
                 // Legacy themes keep their geometry.
+                // claude/opt-pc-shots: full bar height from
+                // the safe top (bar band y60–208; see JoeSearch).
                 .padding(.top, theme.id == .privateCinema
-                         ? joePCBarHeight - 60 : 0)
+                         ? joePCBarHeight : 0)
             chipRow
             if let message = store.statusMessage {
                 Text(message)
@@ -559,7 +561,13 @@ struct JoeTVSection: View {
                     .padding(.vertical, 6)
                     .padding(.horizontal, 4)
                     .id("joeTVSectionTop")
+                    // claude/opt-2 (owner photo: outermost tile frame cut):
+                    // the PC tile ring (3/5) + 1.045 scale reach past the
+                    // clip; inset 16 + scroll widened 16, horizontally
+                    // only (the v2.0.16 vertical clip rule stands).
+                    .padding(.horizontal, 16)
                 }
+                .padding(.horizontal, -16)
                 // v2.0.49 (item 7, fix round): the
                 // Menu-to-top jump's scroll hook, inside
                 // the reader.
@@ -641,7 +649,13 @@ struct JoeTVSection: View {
                     .padding(.vertical, 6)
                     .padding(.horizontal, 4)
                     .id("joeTVSectionTop")
+                    // claude/opt-2 (owner photo: outermost tile frame cut):
+                    // the PC tile ring (3/5) + 1.045 scale reach past the
+                    // clip; inset 16 + scroll widened 16, horizontally
+                    // only (the v2.0.16 vertical clip rule stands).
+                    .padding(.horizontal, 16)
                 }
+                .padding(.horizontal, -16)
                 // v2.0.49 (item 7, fix round): the
                 // Menu-to-top jump's scroll hook, inside
                 // the reader.
@@ -727,7 +741,13 @@ struct JoeTVSection: View {
                     .padding(.vertical, 6)
                     .padding(.horizontal, 4)
                     .id("joeTVSectionTop")
+                    // claude/opt-2 (owner photo: outermost tile frame cut):
+                    // the PC tile ring (3/5) + 1.045 scale reach past the
+                    // clip; inset 16 + scroll widened 16, horizontally
+                    // only (the v2.0.16 vertical clip rule stands).
+                    .padding(.horizontal, 16)
                 }
+                .padding(.horizontal, -16)
                 // v2.0.49 (item 7, fix round): the
                 // Menu-to-top jump's scroll hook, inside
                 // the reader.
