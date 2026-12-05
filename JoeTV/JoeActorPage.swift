@@ -1672,7 +1672,9 @@ private struct CinemaPosterCard: View {
                 if let posterURL {
                     JoeRemoteImage(
                         url: posterURL, targetPixels: 480,
-                        fit: true, slotClass: .portrait,
+                        // claude/opt-pc-shots: fills the 205×263
+                        // slot like the homes' cards (owner 2026-12-04).
+                        fit: false, slotClass: .portrait,
                         fallbackProvider: tmdbFallback
                     ) {
                         placeholderArt

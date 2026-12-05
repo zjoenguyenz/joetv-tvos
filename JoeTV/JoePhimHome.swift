@@ -3981,7 +3981,12 @@ private struct JoeCinemaArt: View {
     var body: some View {
         ZStack {
             Color.black.opacity(0.35)
-            JoeRemoteImage(url: url, targetPixels: 480, fit: !fill,
+            // claude/opt-pc-shots (owner 2026-12-04, TV photo:
+            // "poster chưa đúng size nên không full được"): the
+            // portrait art FILLS its 205×263 slot (the design's
+            // object-fit: cover), cropped by the slot's clip, instead
+            // of letterboxing a 2:3 poster with Ink bars at the sides.
+            JoeRemoteImage(url: url, targetPixels: 480, fit: false,
                            slotClass: fill ? .any : .portrait,
                            fallbackProvider: tmdbFallback) {
                 Image(systemName: "film")

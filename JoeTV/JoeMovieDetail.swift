@@ -1751,10 +1751,12 @@ struct JoeMovieDetail: View {
             // spacer collapses and the block flows
             // naturally under the header, as before.
             Spacer(minLength: 0)
-            Divider()
-                .padding(.top, 38)
+            // claude/opt-pc-shots (owner 2026-12-04, TV photos:
+            // "cái line này trong chi tiết phim … bỏ nó đi luôn"):
+            // no hairline above the source block; the gap it
+            // carried (38 + 1 + 20) stays.
             pcSourceBlock(d)
-                .padding(.top, 20)
+                .padding(.top, 59)
         }
         .frame(minHeight: 919, alignment: .top))
     }

@@ -1968,7 +1968,8 @@ struct JoeTorrentDetail: View {
     @ViewBuilder
     private var cinemaStreamSection: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Divider()
+            // claude/opt-pc-shots: no hairline above the
+            // source block (owner 2026-12-04, as on the detail).
             Text("Chọn nguồn phát")
                 // FIX-214: the unified source-heading
                 // decision (see pcSourceBlock in

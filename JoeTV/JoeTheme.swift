@@ -1395,7 +1395,13 @@ struct PosterCard: View {
             // 480 bucket — the card art is ~240 pt wide, so the
             // 720 bucket was pure waste. Hero/band 1920 loads
             // live at their own call sites and are untouched.
-            JoeRemoteImage(url: posterURL, targetPixels: 480, fit: !artFill,
+            // claude/opt-pc-shots (owner 2026-12-04): under Private
+            // Cinema the poster fills the card (the design's
+            // object-fit: cover) instead of fitting whole with
+            // side bars; the portrait gate still runs. Other
+            // themes keep the fit-whole rule above.
+            JoeRemoteImage(url: posterURL, targetPixels: 480,
+                           fit: !(artFill || theme.id == .privateCinema),
                            slotClass: artSlotClass,
                            fallbackProvider: tmdbFallback) {
                 if theme.id == .ultra {
