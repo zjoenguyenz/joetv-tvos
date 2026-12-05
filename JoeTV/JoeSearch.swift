@@ -220,8 +220,14 @@ struct JoeSearchView: View {
         // grants) as a top padding. Legacy themes keep
         // the ambient frame exactly.
         .padding(.horizontal, theme.id == .privateCinema ? 14 : 0)
+        // claude/opt-pc-shots (simulator capture 2026-12-04):
+        // the shell's PC bar sits INSIDE the 60 pt safe area
+        // (band y60–208, nav centred at y134), so "bar − 60"
+        // started the headline at y148, under the nav text.
+        // The clearance is the full bar height from the safe
+        // top (content at y208), like the homes' inset.
         .padding(.top, theme.id == .privateCinema
-                 ? joePCBarHeight - 60 : 0)
+                 ? joePCBarHeight : 0)
         // v2.1.1 (WS-E): the discovery grid's data — one
         // trending-file load per search-layer appearance,
         // PC only (loadDiscovery guards the theme itself).

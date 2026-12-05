@@ -201,12 +201,10 @@ struct JoeTorrentHome: View {
                                 // double-inset the rail to
                                 // 108).
                                 favRail
-                            } header: {
-                                torContextStrip
-                                    // claude/opt-2 (FL-427): Ink
-                                    // above the strip while pinned.
-                                    .joePCPinnedBandCover()
                             }
+                            // claude/opt-pc-shots (owner 2026-12-04: "cái title ở đây
+                            // không cần" — the focused card already names the film):
+                            // no pinned context strip; rails fade under the bar instead.
                             // claude/opt-2 (FL-457, owner
                             // ruling): the Section's plain
                             // Ink fill (v2.1.1 WS-I/FIX-6)
@@ -293,6 +291,8 @@ struct JoeTorrentHome: View {
                 .padding(.top, theme.id == .privateCinema ? -joePCBarHeight : 0)
             }
             .joePCBarInset()
+            // claude/opt-pc-shots: content dissolves under the bar (no band).
+            .joePCTopFade()
             // claude/opt-2 (FL-457): the full-screen backdrop behind
             // the whole page (Private Cinema only; see JoePrivateCinema).
             .joePCPageBackdrop(torBackdrop)
@@ -1294,64 +1294,6 @@ struct JoeTorrentHome: View {
         }
     }
 
-    /// The PC context strip (WS-H): the pinned Section
-    /// header — focused title · year · its rail · "Dãy
-    /// NN/TT · ↑ để trở lại", from the existing focus
-    /// memory. This view has no hero (WS-H mapping §5
-    /// flag); the strip's rest state names the section.
-    private var torContextStrip: some View {
-        let info = torContextInfo
-        return HStack(alignment: .center, spacing: 14) {
-            // FIX-8 / C-R4-2: the drawn composition
-            // (delivery-joetv-TorrentManyRails-browse.png)
-            // — left column: the surface eyebrow in small
-            // caps ABOVE the title, the meta riding the
-            // title's baseline beside it.
-            VStack(alignment: .leading, spacing: 4) {
-                Text("TORRENT / ĐANG KHÁM PHÁ")
-                    .font(JoePCType.outfit(15, weight: .medium))
-                    .tracking(3.6)
-                    .foregroundStyle(theme.heroMeta)
-                    .lineLimit(1)
-                HStack(alignment: .firstTextBaseline, spacing: 14) {
-                    // FIX-5 / Lens C Finding 1 (C4): the spec's strip title is 34/500.
-                    // GATE-213 R1 Lens 3: the family is
-                    // Bricolage (RECALC-SPEC §2.3), meta
-                    // Outfit 20/400.
-                    Text(info.title)
-                        .font(JoePCType.display(34, weight: .medium))
-                        .foregroundStyle(theme.text)
-                        .lineLimit(1)
-                    if !info.meta.isEmpty {
-                        Text(info.meta)
-                            .font(JoePCType.outfit(20))
-                            .foregroundStyle(theme.meta)
-                            .lineLimit(1)
-                    }
-                }
-            }
-            .background(alignment: .leading) {
-                JoeCinemaStreak()
-                    .padding(.vertical, -14)
-                    .padding(.leading, -100)
-                    .padding(.trailing, -460)
-            }
-            .background {
-                GeometryReader { g in
-                    Color.clear
-                        .preference(key: JoePCStripTextWidthKey.self, value: g.size.width)
-                }
-            }
-        }
-        .padding(.leading, 14)
-        .padding(.trailing, 14)
-        .frame(height: 88)
-        .frame(maxWidth: .infinity, alignment: .leading)  // Cach C fix: strip content hugs the left edge (Spacer removed with the right block)
-        // claude/opt-2 (owner: glass bar, not a black bar over
-        // the full-screen backdrop): JoeCinemaGlass, drawn edge
-        // to edge (background only, -80 over the safe-area inset;
-        // no layout change).
-    }
 
     /// The strip's content for the torrent home: resolve
     /// the focused meta ("torCat:…|metaId" /

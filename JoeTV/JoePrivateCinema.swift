@@ -97,182 +97,41 @@ extension View {
     }
 }
 
-/// claude/opt-2 (FL-427, pinned state): the band cover for a
-/// Private Cinema home's pinned context strip.
-///
-/// Mechanism of the fault: joePCBarInset reserves the bar's
-/// height with a CLEAR safeAreaInset, and a scroll view's
-/// content keeps scrolling UNDER its insets. Once the strip
-/// pins, the rails therefore slide up behind the transparent
-/// bar and through any gap above the strip, so rail titles
-/// paint over whatever is behind (the poster backdrop). The
-/// deep-state drawing (RECALC-SPEC §3.0 / §3.1 "Trạng thái
-/// sâu"; TRIAL-Home-recalc-deep.png, measured: y0–131 flat
-/// Ink #0C1215, strip y132–219 Ink) has NOTHING above the
-/// strip but flat Ink under the bar's own text.
-///
-/// The cover is paint only (no state, no preference writes,
-/// so no layout feedback): a GeometryReader in the strip's
-/// background reads the strip's global frame; while the strip
-/// sits at the pinned position (its top within the band
-/// threshold below — the rest position is the hero stage's
-/// foot, 560/600, far below it) it paints theme.bg (Ink) from
-/// the screen's top edge down to the strip's bottom, across
-/// the full 1920 canvas. The shell draws the bar ABOVE the
-/// content, so the wordmark, nav and clock stay on top. At
-/// rest it paints nothing, so the hero/backdrop at rest is
-/// untouched.
-/// claude/opt-2 (owner, 2026-11-22: "backdrop bị 1 thanh
-/// ngang màu đen … làm theo dạng thanh kính để không bị
-/// che"): the Private Cinema context strip and the pinned
-/// band above it are GLASS, not opaque Ink. Once the backdrop
-/// became full screen (FL-457) the opaque 88 pt strip read as
-/// a black bar laid across the art. The glass is the system
-/// ultra-thin material (frosted: the art stays visible, rail
-/// text behind it is blurred illegible) under a light Ink
-/// tint for the strip's own text. One definition for the four
-/// homes' strips and the pinned band cover. Paint only.
-///
-/// claude/opt-2 (owner log 2026-11-22: "lag 1 chút xíu so với
-/// cái cũ"): a live material blur re-samples everything
-/// behind it on every frame. At rest nothing moves behind the
-/// strip, so the strip itself is a plain tinted glass
-/// (`frosted: false`, no blur, Ink 0.5). The frosted material
-/// is used ONLY by the pinned band cover, which paints solely
-/// while the strip is pinned and rails scroll beneath it; it
-/// covers the strip's own area too, so the pinned strip reads
-/// as frosted glass and rail text behind it stays illegible.
-/// Owner's strip (2026-11-23): NOT a bar — one streak from the left. The veil
-/// hugs the measured text block exactly (this view is the text block's
-/// background, extended by `tail` on the trailing side); the extension is the
-/// fade zone: the veil holds solid behind the text itself, then dissolves
-/// gradually across the whole tail and disappears completely. The text is
-/// never masked — only the veil fades.
-struct JoeCinemaStreak: View {
+/// claude/opt-pc-shots (owner 2026-12-04, option A: "no band"):
+/// the PC homes' scroll content dissolves as it rises into the
+/// bar's zone instead of meeting any band edge. A mask on the
+/// scroll view only (the page backdrop is mounted OUTSIDE it,
+/// so the art is never masked): fully clear through the nav
+/// text, then a long eased ramp (×.22 / ×.55) to opaque
+/// 260 pt below the scroll view's top. Hero text that
+/// scrolls up with the first rail, and rails scrolling under
+/// the pinned strip's zone, fade out before they can touch
+/// the nav row. Nothing is painted: no Ink, no glass, no edge.
+/// Other themes: untouched.
+private struct JoePCTopFade: ViewModifier {
     @Environment(\.joeTheme) private var theme
-    var tail: CGFloat = 460
-    var body: some View {
-        GeometryReader { geo in
-            let w = geo.size.width
-            let solid = w > tail ? (w - tail) / w : 0
-            let tailFrac = w > tail ? tail / w : 1
-            ZStack {
-                theme.bg.opacity(0.30)
-                LinearGradient(colors: [Color.white.opacity(0.09), Color.white.opacity(0)],
-                               startPoint: .top, endPoint: .bottom)
-            }
-            .mask {
-                // Cách C3 (owner polish): eased multi-stop fade — solid to
-                // the end of the text, then 55% / 22% / gone, so the tail
-                // dissolves softly instead of one straight ramp.
-                LinearGradient(stops: [
-                    Gradient.Stop(color: .black, location: 0),
-                    Gradient.Stop(color: .black, location: solid),
-                    Gradient.Stop(color: .black.opacity(0.55), location: solid + 0.45 * tailFrac),
-                    Gradient.Stop(color: .black.opacity(0.22), location: solid + 0.78 * tailFrac),
-                    Gradient.Stop(color: .clear, location: 1),
-                ], startPoint: .leading, endPoint: .trailing)
-            }
-            .mask {
-                LinearGradient(stops: [
-                    Gradient.Stop(color: .clear, location: 0),
-                    Gradient.Stop(color: .black, location: 0.22),
-                    Gradient.Stop(color: .black, location: 0.78),
-                    Gradient.Stop(color: .clear, location: 1),
-                ], startPoint: .top, endPoint: .bottom)
-            }
-        }
-        .allowsHitTesting(false)
-    }
-}
-
-struct JoeCinemaGlass: View {
-    var frosted: Bool = false
-    @Environment(\.joeTheme) private var theme
-
-    var body: some View {
-        ZStack {
-            if frosted {
-                Rectangle().fill(.ultraThinMaterial)
-                theme.bg.opacity(0.35)
-            } else {
-                // claude/opt-2 (owner 2026-11-22 23:08: "hiệu ứng
-                // gương khi đang ở trên rail đầu tiên, để nó không
-                // bị che hoàn toàn backdrop"): at rest the strip is
-                // a light MIRROR glass, not a tinted band — a faint
-                // Ink veil for the text, a soft sheen falling from
-                // the top edge and hairline edges top and bottom.
-                // The backdrop reads through it. The darker pinned
-                // look is painted by the pinned band cover instead
-                // (see JoePCPinnedBandCover), unchanged.
-                theme.bg.opacity(0.15)
-                LinearGradient(colors: [Color.white.opacity(0.08),
-                                        Color.white.opacity(0.0)],
-                               startPoint: .top, endPoint: .bottom)
-                VStack(spacing: 0) {
-                    Color.white.opacity(0.14).frame(height: 1)
-                    Spacer(minLength: 0)
-                    Color.white.opacity(0.10).frame(height: 1)
-                }
-            }
-        }
-        .allowsHitTesting(false)
-    }
-}
-
-let joePCPinnedStripThreshold: CGFloat = 330
-
-/// Cách C2 (owner, 2026-11-23): the strip publishes the measured width of its
-/// text block; the pinned cover sizes its streak from that number (+ a fade
-/// tail) instead of a fixed length — short title, short streak; long title,
-/// long streak. ("làm nó dạng fade theo độ dài của chữ title")
-struct JoePCStripTextWidthKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = max(value, nextValue())
-    }
-}
-
-/// claude/strip-backdrop-cover (owner 2026-11-23, TV photos:
-/// "cái vệt đó … nhìn khó chịu … cách nào chuyên nghiệp hơn"):
-/// the pinned strip no longer carries a frosted streak. While
-/// the strip is pinned, the region from the screen top down to
-/// the strip's bottom is covered by a COPY of the page backdrop
-/// itself — the same bitmap(s), the same crossfade, the same
-/// left/page scrims, at the same screen position — so the cover
-/// is pixel-identical to what sits behind it and has no visible
-/// shape. Its only visible effect: rails that scroll up under
-/// the strip dissolve into the backdrop over a short eased skirt
-/// below the strip instead of sliding behind the title. The
-/// strip itself keeps its at-rest streak (JoeCinemaStreak), so
-/// pinned reads the same as rest. A gentle Ink ramp gives the
-/// strip band the page-scrim value the strip has at rest
-/// (≈0.35 at y 560–648), starting below the bar's text.
-///
-/// Performance: no blur, no material. The copy is cropped to
-/// the cover (1920 × strip bottom + skirt) and flattened with
-/// drawingGroup, so it re-rasterizes only when the backdrop
-/// changes (focus crossfade) or the strip moves into its pinned
-/// spot — never per scroll frame once pinned.
-private struct JoePCPinnedBandCover: ViewModifier {
-    @Environment(\.joeTheme) private var theme
-    @Environment(\.joePCBackdropController) private var backdrop
 
     @ViewBuilder
     func body(content: Content) -> some View {
         if theme.id == .privateCinema {
-            content.background(alignment: .topLeading) {
-                GeometryReader { geo in
-                    let frame = geo.frame(in: .global)
-                    let pinned = frame.minY <= joePCPinnedStripThreshold
-                    let above = max(0, frame.minY)
-                    if pinned {
-                        JoePCPinnedBackdropCover(
-                            controller: backdrop,
-                            stripTop: above,
-                            stripBottom: above + frame.height)
-                            .offset(x: -frame.minX, y: -above)
-                    }
+            // Simulator capture 2026-12-04: a ramp that ended at
+            // the bar's foot read as a hard cut right under the
+            // nav row. The dissolve now starts below the nav text
+            // (the bar band is y60–208; nav centred y134, so 110
+            // from the scroll view's top = y170) and runs a long
+            // eased 150 pt, so a rail rising toward the bar fades
+            // through it instead of stopping at an edge.
+            content.mask {
+                VStack(spacing: 0) {
+                    Color.clear.frame(height: 110)
+                    LinearGradient(stops: [
+                        Gradient.Stop(color: .clear, location: 0),
+                        Gradient.Stop(color: .black.opacity(0.22), location: 0.35),
+                        Gradient.Stop(color: .black.opacity(0.55), location: 0.62),
+                        Gradient.Stop(color: .black, location: 1),
+                    ], startPoint: .top, endPoint: .bottom)
+                    .frame(height: 150)
+                    Color.black
                 }
             }
         } else {
@@ -281,69 +140,9 @@ private struct JoePCPinnedBandCover: ViewModifier {
     }
 }
 
-/// The cover's paint (see JoePCPinnedBandCover).
-private struct JoePCPinnedBackdropCover: View {
-    /// nil only if a home forgot joePCPageBackdrop — then the
-    /// cover falls back to flat Ink (the FL-427 deep state).
-    let controller: JoeCinemaBackdropController?
-    let stripTop: CGFloat
-    let stripBottom: CGFloat
-    @Environment(\.joeTheme) private var theme
-
-    /// Eased dissolve of the rails below the strip.
-    static let skirt: CGFloat = 44
-    /// The page-scrim value the strip sits on at rest.
-    static let stripTint: Double = 0.35
-    /// The tint ramps in over this distance above the strip.
-    static let tintRamp: CGFloat = 72
-
-    var body: some View {
-        let h = stripBottom + Self.skirt
-        ZStack(alignment: .top) {
-            if let controller {
-                ZStack {
-                    JoeCinemaBackdropLayer(controller: controller)
-                    Rectangle().fill(JoeCinemaScrims.left)
-                    Rectangle().fill(JoeCinemaScrims.page)
-                }
-                .frame(width: 1920, height: 1080)
-                .frame(width: 1920, height: h, alignment: .top)
-                .clipped()
-            } else {
-                theme.bg
-            }
-            LinearGradient(stops: [
-                Gradient.Stop(color: theme.bg.opacity(0), location: 0),
-                Gradient.Stop(color: theme.bg.opacity(0),
-                              location: max(0, stripTop - Self.tintRamp) / h),
-                Gradient.Stop(color: theme.bg.opacity(Self.stripTint),
-                              location: stripTop / h),
-                Gradient.Stop(color: theme.bg.opacity(Self.stripTint), location: 1),
-            ], startPoint: .top, endPoint: .bottom)
-        }
-        .frame(width: 1920, height: h, alignment: .top)
-        .drawingGroup()
-        .mask {
-            // Solid through the strip, then the house eased fade
-            // (×.55 / ×.22 / 0) over the skirt.
-            let solid = stripBottom / h
-            let span = 1 - solid
-            LinearGradient(stops: [
-                Gradient.Stop(color: .black, location: 0),
-                Gradient.Stop(color: .black, location: solid),
-                Gradient.Stop(color: .black.opacity(0.55), location: solid + 0.45 * span),
-                Gradient.Stop(color: .black.opacity(0.22), location: solid + 0.78 * span),
-                Gradient.Stop(color: .clear, location: 1),
-            ], startPoint: .top, endPoint: .bottom)
-        }
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-    }
-}
-
 extension View {
-    func joePCPinnedBandCover() -> some View {
-        modifier(JoePCPinnedBandCover())
+    func joePCTopFade() -> some View {
+        modifier(JoePCTopFade())
     }
 }
 
@@ -1185,7 +984,6 @@ struct JoeCinemaPageBackdrop: View {
             Rectangle().fill(JoeCinemaScrims.page)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .ignoresSafeArea()
         // claude/opt-2 (owner log 2026-11-22, lag vs 2.1.4):
         // the full-screen backdrop now sits under the rails
         // the whole time you browse, so every scroll frame
@@ -1196,21 +994,17 @@ struct JoeCinemaPageBackdrop: View {
         // scroll frame. Same pixels.
         .drawingGroup()
         .clipped()
+        // claude/opt-pc-shots (simulator capture 2026-12-04): the
+        // safe-area escape must wrap the flattened layer. With
+        // .ignoresSafeArea() INSIDE .drawingGroup()/.clipped(),
+        // the offscreen layer and its clip took the safe-area
+        // frame, so the "full-screen" backdrop rendered inset
+        // 80/60 with Ink margins on three sides, and the pinned
+        // strip's backdrop copy (drawn at full-screen geometry,
+        // since removed) no longer lined up with it.
+        .ignoresSafeArea()
         .allowsHitTesting(false)
         .accessibilityHidden(true)
-    }
-}
-
-private struct JoePCBackdropControllerKey: EnvironmentKey {
-    static let defaultValue: JoeCinemaBackdropController? = nil
-}
-
-extension EnvironmentValues {
-    /// The home's page-backdrop controller, published by
-    /// joePCPageBackdrop for the pinned strip's cover.
-    var joePCBackdropController: JoeCinemaBackdropController? {
-        get { self[JoePCBackdropControllerKey.self] }
-        set { self[JoePCBackdropControllerKey.self] = newValue }
     }
 }
 
@@ -1224,9 +1018,6 @@ private struct JoePCPageBackdrop: ViewModifier {
     func body(content: Content) -> some View {
         if theme.id == .privateCinema {
             content
-                // claude/strip-backdrop-cover: the pinned strip's
-                // cover paints a copy of this same backdrop.
-                .environment(\.joePCBackdropController, controller)
                 .background {
                     JoeCinemaPageBackdrop(controller: controller)
                 }

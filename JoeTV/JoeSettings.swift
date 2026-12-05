@@ -712,7 +712,10 @@ struct JoeSettingsView: View {
             // clearance sweep missed (NO-REPEAT sweep:
             // root + TV section + Search all covered in
             // this round).
-            .padding(.top, joePCBarHeight - 60)
+            // claude/opt-pc-shots: full bar height from the
+            // safe top (the bar band is y60–208; "− 60" left
+            // the Quay lại row under the nav, see JoeSearch).
+            .padding(.top, joePCBarHeight)
             .onChange(of: pcTopScrollSignal) { _, _ in
                 proxy.scrollTo("joePCSettingsTop", anchor: .top)
             }

@@ -619,12 +619,10 @@ struct JoeHomeScreen: View {
                 ForEach(cinemaActiveRailStack, id: \.self) { item in
                     cinemaRailStackItem(item)
                 }
-                } header: {
-                    cinemaContextStrip
-                        // claude/opt-2 (FL-427): Ink above the
-                        // strip while it is pinned.
-                        .joePCPinnedBandCover()
                 }
+                // claude/opt-pc-shots (owner 2026-12-04: "cái title ở đây
+                // không cần" — the focused card already names the film):
+                // no pinned context strip; rails fade under the bar instead.
                 if catalogueEmpty && phim.loading && !phim.loadTimedOut {
                     ProgressView("Đang tải thư viện phim…")
                         .font(JoePCType.outfit(29))
@@ -665,6 +663,8 @@ struct JoeHomeScreen: View {
             .padding(.bottom, 64)
         }
         .joePCBarInset()
+        // claude/opt-pc-shots: content dissolves under the bar (no band).
+        .joePCTopFade()
         // claude/opt-2 (FL-457): the full-screen backdrop behind
         // the whole page (Private Cinema only; see JoePrivateCinema).
         .joePCPageBackdrop(cinemaBackdrop)
@@ -1095,74 +1095,6 @@ struct JoeHomeScreen: View {
 
     // MARK: - Private Cinema context strip (v2.1.1, WS-H)
 
-    /// The 88 px context strip (WS-H): the Section header
-    /// the OS pins once the hero scrolls away — title ·
-    /// year · duration · source rail name · "Dãy NN/TT ·
-    /// ↑ để trở lại", derived from the EXISTING focus
-    /// memory (the last focused card), falling back to
-    /// the hero title at rest. Height 88 pt (FIX-3: the
-    /// settled convention is design px = pt 1:1 and the
-    /// many-rails spec gives the strip h88 — WS-H's 44 pt
-    /// was a ÷2 value), Panel-family bar over the Ink
-    /// background so the pinned strip stays legible over
-    /// scrolling art.
-    private var cinemaContextStrip: some View {
-        let info = cinemaContextInfo
-        return HStack(alignment: .center, spacing: 14) {
-            // FIX-8 / C-R4-2: the drawn composition
-            // (delivery-joetv-PhimManyRails-browse.png) —
-            // left column: the surface eyebrow in small
-            // caps ABOVE the title, the meta riding the
-            // title's baseline beside it.
-            VStack(alignment: .leading, spacing: 4) {
-                // FIX-214 (FULL-THEME-AUDIT-214 B3): the
-                // eyebrow names the SCREEN — the Phim
-                // screen's strip hard-coded the Trang chủ
-                // line (the shared-core fault family).
-                Text("TRANG CHỦ / ĐANG KHÁM PHÁ")
-                    .font(JoePCType.outfit(15, weight: .medium))
-                    .tracking(3.6)
-                    .foregroundStyle(theme.heroMeta)
-                    .lineLimit(1)
-                HStack(alignment: .firstTextBaseline, spacing: 14) {
-                    // FIX-4 / C4: the spec's strip title is 34/500.
-                    // GATE-213 R1 Lens 3: the family is
-                    // Bricolage (RECALC-SPEC §2.3), meta
-                    // Outfit 20/400.
-                    Text(info.title)
-                        .font(JoePCType.display(34, weight: .medium))
-                        .foregroundStyle(theme.text)
-                        .lineLimit(1)
-                    if !info.meta.isEmpty {
-                        Text(info.meta)
-                            .font(JoePCType.outfit(20))
-                            .foregroundStyle(theme.meta)
-                            .lineLimit(1)
-                    }
-                }
-            }
-            .background(alignment: .leading) {
-                JoeCinemaStreak()
-                    .padding(.vertical, -14)
-                    .padding(.leading, -100)
-                    .padding(.trailing, -460)
-            }
-            .background {
-                GeometryReader { g in
-                    Color.clear
-                        .preference(key: JoePCStripTextWidthKey.self, value: g.size.width)
-                }
-            }
-        }
-        .padding(.leading, 14)
-        .padding(.trailing, 14)
-        .frame(height: 88)
-        .frame(maxWidth: .infinity, alignment: .leading)  // Cach C fix: strip content hugs the left edge (Spacer removed with the right block)
-        // claude/opt-2 (owner: glass bar, not a black bar over
-        // the full-screen backdrop): JoeCinemaGlass, drawn edge
-        // to edge (background only, -80 over the safe-area inset;
-        // no layout change).
-    }
 
     /// The strip's content: (title, meta line, rail line)
     /// for the currently focused card, resolved from the

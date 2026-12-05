@@ -97,8 +97,10 @@ struct JoeTVSection: View {
                 // section was one of the three surfaces
                 // the 2.1.3 clearance sweep missed.
                 // Legacy themes keep their geometry.
+                // claude/opt-pc-shots: full bar height from
+                // the safe top (bar band y60–208; see JoeSearch).
                 .padding(.top, theme.id == .privateCinema
-                         ? joePCBarHeight - 60 : 0)
+                         ? joePCBarHeight : 0)
             chipRow
             if let message = store.statusMessage {
                 Text(message)

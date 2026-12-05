@@ -730,12 +730,10 @@ struct JoeTVBView: View {
                             ytRailSections(snapshot)
                         }
                         pcAppendSections(catalog)
-                    } header: {
-                        tvbContextStrip(catalog)
-                            // claude/opt-2 (FL-427): Ink above
-                            // the strip while it is pinned.
-                            .joePCPinnedBandCover()
                     }
+                    // claude/opt-pc-shots (owner 2026-12-04: "cái title ở đây
+                    // không cần" — the focused card already names the film):
+                    // no pinned context strip; rails fade under the bar instead.
                     // claude/opt-2 (FL-457, owner ruling): the
                     // Section's plain Ink fill is removed — it
                     // cut the full-screen page backdrop at the
@@ -771,6 +769,8 @@ struct JoeTVBView: View {
             .padding(.bottom, 64)
             }
             .joePCBarInset()
+            // claude/opt-pc-shots: content dissolves under the bar (no band).
+            .joePCTopFade()
             // claude/opt-2 (FL-457): the full-screen backdrop behind
             // the whole page (Private Cinema only; see JoePrivateCinema).
             .joePCPageBackdrop(tvbBackdrop)
@@ -1427,67 +1427,6 @@ struct JoeTVBView: View {
         }
     }
 
-    /// The PC context strip (WS-H): the pinned Section
-    /// header — the focused title · its meta · its rail ·
-    /// "Dãy NN/TT · ↑ để trở lại", derived from the
-    /// existing cardFocus memory. (FIX-6: this view now
-    /// HAS a hero and a CW rail — both derive from the
-    /// same cardFocus memory and the same visible-rail
-    /// list; the strip's rest state still names the
-    /// section itself.)
-    private func tvbContextStrip(_ catalog: TVBCatalog) -> some View {
-        let info = tvbContextInfo(catalog)
-        return HStack(alignment: .center, spacing: 14) {
-            // FIX-8 / C-R4-2: the drawn composition
-            // (delivery-joetv-TVBManyRails-browse.png) —
-            // left column: the surface eyebrow in small
-            // caps ABOVE the title, the meta riding the
-            // title's baseline beside it.
-            VStack(alignment: .leading, spacing: 4) {
-                Text("TVB / ĐANG KHÁM PHÁ")
-                    .font(JoePCType.outfit(15, weight: .medium))
-                    .tracking(3.6)
-                    .foregroundStyle(theme.heroMeta)
-                    .lineLimit(1)
-                HStack(alignment: .firstTextBaseline, spacing: 14) {
-                    // FIX-4 / C4: the spec's strip title is 34/500.
-                    // GATE-213 R1 Lens 3: the family is
-                    // Bricolage (RECALC-SPEC §2.3), meta
-                    // Outfit 20/400.
-                    Text(info.title)
-                        .font(JoePCType.display(34, weight: .medium))
-                        .foregroundStyle(theme.text)
-                        .lineLimit(1)
-                    if !info.meta.isEmpty {
-                        Text(info.meta)
-                            .font(JoePCType.outfit(20))
-                            .foregroundStyle(theme.meta)
-                            .lineLimit(1)
-                    }
-                }
-            }
-            .background(alignment: .leading) {
-                JoeCinemaStreak()
-                    .padding(.vertical, -14)
-                    .padding(.leading, -100)
-                    .padding(.trailing, -460)
-            }
-            .background {
-                GeometryReader { g in
-                    Color.clear
-                        .preference(key: JoePCStripTextWidthKey.self, value: g.size.width)
-                }
-            }
-        }
-        .padding(.leading, 14)
-        .padding(.trailing, 14)
-        .frame(height: 88)
-        .frame(maxWidth: .infinity, alignment: .leading)  // Cach C fix: strip content hugs the left edge (Spacer removed with the right block)
-        // claude/opt-2 (owner: glass bar, not a black bar over
-        // the full-screen backdrop): JoeCinemaGlass, drawn edge
-        // to edge (background only, -80 over the safe-area inset;
-        // no layout change).
-    }
 
     /// The strip's content for the TVB home: resolve the
     /// focused card ("scope|tmdbId" for catalogue cards,
@@ -2341,8 +2280,10 @@ struct JoeTVBSearchView: View {
         // Legacy themes keep the ambient frame exactly
         // (their shell is a VStack — bar above content).
         .padding(.horizontal, theme.id == .privateCinema ? 14 : 0)
+        // claude/opt-pc-shots: full bar height from the safe
+        // top (bar band y60–208; see JoeSearch).
         .padding(.top, theme.id == .privateCinema
-                 ? joePCBarHeight - 60 : 0)
+                 ? joePCBarHeight : 0)
         // v2.0.17: strip edits search live (no debounce —
         // the snapshot is on-device; runSearch is sync).
         .onChange(of: query) { _, _ in liveSearch() }
